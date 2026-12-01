@@ -385,6 +385,10 @@ scripts/release.sh --push      # 打 tag 并推送，剩下交给 CI
 
 Linux 的两个 job 不用 runner 自带的 Python 打包，而是下载固定版本的 python-build-standalone 来用。原因：`actions/setup-python` 装的是基于镜像 glibc 编译的解释器，22.04 runner 出来的 `libpython3.12.so.1.0` 要求 `GLIBC_2.35`，在麒麟 V10（2.31）上连 `--version` 都跑不起来。python-build-standalone 不论宿主是什么都按 glibc 2.17 编译，所以下限由它决定。tag 和 sha256 都写死在 workflow 里：浮动版本会在某次重打包后悄悄把下限抬回去，而这只在别人的旧系统上才会暴露。`tests/test_cli.py` 读 workflow，防止哪天又退回用 runner 的 Python。
 
+Linux 用 `scripts/envxx-linux.spec` 而不是命令行参数，因为还要做一件命令行做不到的事：不打包系统库（`exclude_system_libraries()`）。`pydantic_core` 依赖 `libgcc_s.so.1`，PyInstaller 会把它解析成构建机 `/usr/lib` 下的那份——Ubuntu 22.04 的 libgcc 自己就要求 `GLIBC_2.35`，解释器压到 2.17 也白搭。而且打进去反而有害：PyInstaller 把 `_MEIPASS` 放进子进程的 `LD_LIBRARY_PATH`，这份 libgcc 会盖住系统自带的，`envxx node22` 就会加载 runner 的 libgcc 而不是系统库。libgcc 每个 glibc 发行版都有，和 manylinux 的约定一样属于不该打包的系统库；`libpython` 例外，它不在 `/usr/lib` 下，来自固定版本的 python-build-standalone，必须跟着二进制走。
+
+`glibc floor` 步骤会解出产物里所有 `.so`、读出最高 `GLIBC_` 符号版本，超过 2.17 就让构建失败。runner 没法真的在旧 glibc 上跑，所以测而不是跑。2.1.1 就是在这一步被拦下的——没有它，这个包会再次发出去。
+
 ## 许可证
 
 [Apache-2.0](LICENSE)

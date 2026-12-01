@@ -141,15 +141,26 @@ jobs:
           "$py" -m pip install --upgrade pip
           "$py" -m pip install -e . pyinstaller
 
+      # Linux builds from scripts/envxx-linux.spec: the fix for the glibc
+      # floor is a spec-only API (exclude_system_libraries), and the spec
+      # carries the shim path too. Windows and macOS keep the command line —
+      # there is nothing to exclude there, and a spec would only add a second
+      # place to keep the entry point in step.
       - name: build
         shell: bash
-        run: >
-          "${ENVXX_BUILD_PYTHON:-python}" -m PyInstaller --clean --noconfirm
-          --onefile --name envxx
-          --paths . --hidden-import envxx
-          --add-data "$GITHUB_WORKSPACE/envxx/data/envxx-shim.exe:envxx/data"
-          --distpath dist --workpath build/work --specpath build
-          envxx/__main__.py
+        run: |
+          py="${ENVXX_BUILD_PYTHON:-python}"
+          if [ -n "${ENVXX_BUILD_PYTHON:-}" ]; then
+            "$py" -m PyInstaller --clean --noconfirm \
+              --distpath dist --workpath build/work \
+              scripts/envxx-linux.spec
+          else
+            "$py" -m PyInstaller --clean --noconfirm --onefile --name envxx \
+              --paths . --hidden-import envxx \
+              --add-data "$GITHUB_WORKSPACE/envxx/data/envxx-shim.exe:envxx/data" \
+              --distpath dist --workpath build/work --specpath build \
+              envxx/__main__.py
+          fi
 
       # A frozen entry point runs without package context, so this catches the
       # relative-import breakage that only shows up in the bundled binary.

@@ -731,6 +731,55 @@ def test_the_linux_build_does_not_use_the_runner_python():
     assert "CArchiveReader" in floor and "GLIBC_" in floor, (
         "nothing checks the glibc floor before the artifact is published"
     )
+    # the check has to name the limit it enforces, not just print a number
+    assert "LIMIT = (2, 17)" in floor
+
+
+def test_the_linux_spec_excludes_system_libraries():
+    """A packed libgcc put a 2.35 floor on a binary built for 2.17.
+
+    pydantic_core needs libgcc_s.so.1, and PyInstaller resolves it to the
+    build host's copy under /usr/lib. On the 22.04 runner that copy requires
+    GLIBC_2.35, so the release that fixed the interpreter floor still failed
+    its own floor check — the check caught it before anything shipped.
+
+    Packing it is wrong twice over: the library is present on every glibc
+    system, and _MEIPASS goes on LD_LIBRARY_PATH for child processes, so the
+    copy shadows the real libgcc for every runtime envxx launches. A build
+    that did not exclude it made 'envxx node22' load the runner's libgcc.
+
+    The spec is the only place the call can live, so this file is the guard.
+    """
+    root = Path(__file__).resolve().parent.parent
+    spec = (root / "scripts" / "envxx-linux.spec").read_text(encoding="utf-8")
+
+    # a comment mentioning the call must not satisfy this
+    calls = [
+        line.strip()
+        for line in spec.splitlines()
+        if line.strip().startswith("a.exclude_system_libraries(")
+    ]
+    assert calls, "the Linux build packs the host's system libraries"
+    assert calls == ["a.exclude_system_libraries()"], (
+        "an exception list would let libgcc back in: %r" % (calls,)
+    )
+
+    # libpython lives outside /usr/lib (it comes from the pinned interpreter)
+    # and has to travel with the binary; the default rule keeps '*python*'
+    assert "python-build-standalone" in spec
+
+    # the entry point and the shim have to resolve against the spec's own
+    # directory, which is what made --add-data fail when --specpath moved it
+    assert "SPECPATH" in spec
+    assert '"envxx", "data", "envxx-shim.exe"' in spec
+
+    workflow = (root / ".github" / "workflows" / "release.yml").read_text(
+        encoding="utf-8"
+    )
+    build_step = workflow.split("- name: build", 1)[1].split("- name:", 1)[0]
+    assert "scripts/envxx-linux.spec" in build_step, (
+        "the spec exists but the Linux build ignores it"
+    )
 
 
 # -- help grouping -----------------------------------------------------------
