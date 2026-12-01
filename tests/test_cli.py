@@ -639,6 +639,35 @@ def test_release_script_is_committed_executable():
     )
 
 
+def test_the_linux_spec_is_tracked_by_git():
+    """A file the build needs has to be in the checkout, not just the tree.
+
+    .gitignore carries PyInstaller's stock '*.spec' rule, which silently
+    excluded scripts/envxx-linux.spec. It built locally — the file was on
+    disk — and the first CI run after the tag found no spec at all, because
+    'git add -A' had done nothing. The tests read the working tree, so only a
+    check against git can see this.
+    """
+    import subprocess
+
+    root = Path(__file__).resolve().parent.parent
+    result = subprocess.run(
+        ["git", "ls-files", "scripts/envxx-linux.spec"],
+        cwd=root, capture_output=True, text=True,
+    )
+    if result.returncode != 0:
+        pytest.skip("not a git checkout")
+    assert result.stdout.strip(), (
+        "scripts/envxx-linux.spec is not committed; .gitignore's '*.spec' "
+        "rule covers it, so check 'git status --short' before tagging"
+    )
+    ignored = subprocess.run(
+        ["git", "check-ignore", "-q", "scripts/envxx-linux.spec"],
+        cwd=root, capture_output=True,
+    )
+    assert ignored.returncode == 1, "the spec is still matched by an ignore rule"
+
+
 def test_the_workflow_checks_the_tag_against_the_version():
     """A forgotten bump must fail CI before anything is published."""
     root = Path(__file__).resolve().parent.parent

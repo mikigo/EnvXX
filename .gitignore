@@ -31,6 +31,9 @@ MANIFEST
 #   before PyInstaller builds the exe, so as to inject date/other infos into it.
 *.manifest
 *.spec
+# ...except the Linux one, which is committed: it carries the system-library
+# exclusion that keeps the glibc floor down, so it is source, not build output.
+!scripts/envxx-linux.spec
 
 # Installer logs
 pip-log.txt
