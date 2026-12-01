@@ -681,6 +681,58 @@ def test_the_build_passes_pyinstaller_an_absolute_shim_path():
     assert "envxx/data/envxx-shim.exe:envxx/data" in add_data[0]
 
 
+def test_the_linux_build_does_not_use_the_runner_python():
+    """A Linux binary packaged by the runner's own interpreter demands the
+    runner image's glibc.
+
+    actions/setup-python installs a python-build-standalone built against the
+    image, so on a 22.04 runner the bundled libpython requires GLIBC_2.35.
+    The binary then aborts on any older glibc before it can print a word:
+
+      Failed to load Python shared library '.../libpython3.12.so.1.0':
+      /lib/x86_64-linux-gnu/libm.so.6: version `GLIBC_2.35' not found
+
+    Kylin V10 SP1 ships glibc 2.31, which is why 2.1.0 never ran there. The
+    Linux jobs therefore download a pinned python-build-standalone (glibc
+    2.17) and build with that. Nothing in the source can assert the floor, so
+    this reads the workflow instead: a regression here is invisible until
+    someone on an older distro runs the release.
+    """
+    root = Path(__file__).resolve().parent.parent
+    workflow = (root / ".github" / "workflows" / "release.yml").read_text(
+        encoding="utf-8"
+    )
+
+    def step(name):
+        """The text of one step in the build job, up to the next one."""
+        assert f"\n      - name: {name}\n" in workflow, f"no {name!r} step"
+        body = workflow.split(f"\n      - name: {name}\n", 1)[1]
+        return body.split("\n      - name:", 1)[0]
+
+    builder = step("linux builder")
+    assert "python-build-standalone" in builder
+    # a floating tag would let a rebuild move the floor back up silently
+    assert "PBS_TAG:" in builder and "PBS_VERSION:" in builder
+    assert "sha256sum -c" in builder, "the downloaded interpreter is unverified"
+
+    # the pin has to be the interpreter the build actually uses
+    for name in ("install", "build"):
+        body = step(name)
+        assert "ENVXX_BUILD_PYTHON" in body, (
+            f"{name!r} would run with the runner's interpreter"
+        )
+        assert "-m PyInstaller" in body or name != "build", (
+            "the PyInstaller script in PATH may belong to another interpreter"
+        )
+
+    # the floor is measured on the artifact, because the runner cannot run it
+    # against an older glibc to prove it
+    floor = step("glibc floor")
+    assert "CArchiveReader" in floor and "GLIBC_" in floor, (
+        "nothing checks the glibc floor before the artifact is published"
+    )
+
+
 # -- help grouping -----------------------------------------------------------
 def test_help_splits_commands_into_panels(capsys):
     """A flat list of twenty tools hides which ones install a runtime."""

@@ -59,8 +59,7 @@ jobs:
       matrix:
         include:
           # PyInstaller cannot cross-compile: each runner produces the binary
-          # for its own OS and CPU. Linux builds use 22.04 so the resulting
-          # ELF only needs glibc 2.35 instead of the 24.04 runner's 2.39.
+          # for its own OS and CPU.
           #
           # The zip is named <version>-<platform>.zip and unpacks to a single
           # directory of the same name holding the binary.
@@ -68,10 +67,16 @@ jobs:
             platform: windows-x64
           - os: windows-11-arm
             platform: windows-arm64
+          # The Linux jobs still run on 22.04 — not for the runner's own glibc,
+          # but so the build tools and the bootloader share a floor no higher
+          # than the interpreter's. The floor itself comes from the interpreter
+          # downloaded in 'linux builder', explained in that step.
           - os: ubuntu-22.04
             platform: linux-x64
+            triple: x86_64-unknown-linux-gnu
           - os: ubuntu-22.04-arm
             platform: linux-arm64
+            triple: aarch64-unknown-linux-gnu
           - os: macos-latest
             platform: macos-arm64
           - os: macos-15-intel
@@ -80,19 +85,67 @@ jobs:
       - uses: actions/checkout@v7
 
       - uses: actions/setup-python@v7
+        if: ${{ !matrix.triple }}
         with:
           python-version: "3.12"
           cache: pip
 
-      - name: install
+      # The runner's own Python is the wrong interpreter for a Linux binary.
+      # actions/setup-python installs a python-build-standalone built against
+      # the image's glibc, so a 22.04 runner yields a bundled libpython that
+      # requires GLIBC_2.35, and the binary then dies on anything older —
+      # Kylin V10 SP1 (glibc 2.31) included:
+      #
+      #   Failed to load Python shared library '.../libpython3.12.so.1.0':
+      #   /lib/x86_64-linux-gnu/libm.so.6: version `GLIBC_2.35' not found
+      #
+      # python-build-standalone compiles against glibc 2.17 whatever the host
+      # is, so downloading the interpreter is what sets the floor. Tag and
+      # digest are pinned: a floating one would move the floor back up the
+      # next time it is rebuilt on a newer base, silently, and only on the
+      # machines of whoever runs an older distro.
+      - name: linux builder
+        if: ${{ matrix.triple }}
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        env:
+          TRIPLE: ${{ matrix.triple }}
+          PBS_TAG: "20261124"
+          PBS_VERSION: "3.12.16"
+          SHA256_X86_64: "7e1adaea26c959d13aa1120be1ae62a1ea1bb52adcb382679fffe9217e22adff"
+          SHA256_AARCH64: "518e24b37e356775d82d5609cd9d48e27e211381a39ae416381ba696bf76c25c"
         run: |
-          python -m pip install --upgrade pip
-          pip install -e . pyinstaller
+          case "$TRIPLE" in
+            x86_64-*) sha="$SHA256_X86_64" ;;
+            aarch64-*) sha="$SHA256_AARCH64" ;;
+            *) echo "::error::no pinned interpreter for $TRIPLE"; exit 1 ;;
+          esac
+          name="cpython-${PBS_VERSION}+${PBS_TAG}-${TRIPLE}-install_only_stripped.tar.gz"
+          # the '+' in the asset name is percent-encoded in the URL
+          curl -sSfL --retry 5 --retry-all-errors -o pbs.tar.gz \
+            "https://github.com/astral-sh/python-build-standalone/releases/download/${PBS_TAG}/${name//+/%2B}"
+          echo "$sha  pbs.tar.gz" | sha256sum -c -
+          rm -rf pbs && mkdir pbs && tar -xzf pbs.tar.gz -C pbs
+          "$RUNNER_TEMP/pbs/python/bin/python3" -V
+          echo "ENVXX_BUILD_PYTHON=$RUNNER_TEMP/pbs/python/bin/python3" >> "$GITHUB_ENV"
+
+      # ENVXX_BUILD_PYTHON names the interpreter for the Linux jobs and is
+      # unset elsewhere, where the setup-python interpreter is the right one.
+      # PyInstaller is invoked as a module for the same reason: the script in
+      # PATH may belong to a different interpreter than the one that installed
+      # it.
+      - name: install
+        shell: bash
+        run: |
+          py="${ENVXX_BUILD_PYTHON:-python}"
+          "$py" -m pip install --upgrade pip
+          "$py" -m pip install -e . pyinstaller
 
       - name: build
         shell: bash
         run: >
-          pyinstaller --clean --noconfirm --onefile --name envxx
+          "${ENVXX_BUILD_PYTHON:-python}" -m PyInstaller --clean --noconfirm
+          --onefile --name envxx
           --paths . --hidden-import envxx
           --add-data "$GITHUB_WORKSPACE/envxx/data/envxx-shim.exe:envxx/data"
           --distpath dist --workpath build/work --specpath build
@@ -113,6 +166,58 @@ jobs:
           grep -q "Portable copies" help.txt
           # no arguments: help on stdout, usage status, nothing on stderr
           test -z "$("$bin" 2>&1 >/dev/null)"
+
+      # The binary cannot be run against an older glibc on the runner, so the
+      # floor is measured instead of exercised. Every bundled .so is unpacked
+      # and its highest GLIBC_ symbol version read; libpython from
+      # python-build-standalone sits at 2.17, and anything above that means a
+      # wheel or an interpreter built against a newer glibc slipped in.
+      #
+      # The static bootloader is not covered here (it is not in the archive);
+      # it is built by PyInstaller's manylinux wheels and stays well below.
+      - name: glibc floor
+        if: ${{ matrix.triple }}
+        shell: bash
+        run: |
+          # ENVXX_BUILD_PYTHON was exported through GITHUB_ENV by the builder
+          # step; PyInstaller's reader has to be importable from it.
+          "$ENVXX_BUILD_PYTHON" - <<'PY'
+          import os
+          import re
+          import subprocess
+          import sys
+          import tempfile
+
+          from PyInstaller.archive.readers import CArchiveReader
+
+          LIMIT = (2, 17)
+          archive = CArchiveReader("dist/envxx")
+          worst = ("-", (0,))
+          with tempfile.TemporaryDirectory() as d:
+              for name in archive.toc:
+                  if not (name.endswith(".so") or ".so." in name):
+                      continue
+                  path = os.path.join(d, "lib")
+                  with open(path, "wb") as f:
+                      f.write(archive.extract(name))
+                  out = subprocess.run(
+                      ["objdump", "-T", "--wide", path],
+                      capture_output=True, text=True,
+                  ).stdout
+                  found = re.findall(r"GLIBC_([0-9.]+)", out)
+                  if not found:
+                      continue
+                  top = max(found, key=lambda s: tuple(map(int, s.split("."))))
+                  print(f"{name}: GLIBC_{top}")
+                  if tuple(map(int, top.split("."))) > worst[1]:
+                      worst = (name, tuple(map(int, top.split("."))))
+          if worst[1] > LIMIT:
+              sys.exit(
+                  f"{worst[0]} needs GLIBC_{'.'.join(map(str, worst[1]))}, "
+                  f"above the {'.'.join(map(str, LIMIT))} floor"
+              )
+          print("floor: GLIBC_" + ".".join(map(str, LIMIT)))
+          PY
 
       - name: resolve version
         id: version

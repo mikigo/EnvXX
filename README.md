@@ -50,6 +50,8 @@ chmod +x "${version}-linux-x64/envxx" && sudo mv "${version}-linux-x64/envxx" /u
 
 二进制是自包含的：typer、rich、httpx 都打在里面，目标机器不需要装 Python。
 
+Linux 二进制要求 glibc 2.17 以上（对应发行版：CentOS/RHEL 7、Ubuntu 16.04 及更晚）。这个下限由打包所用的 python-build-standalone 解释器决定，与构建机的 glibc 无关，所以麒麟 V10（2.31）、统信 UOS、Ubuntu 20.04 都能直接跑，不需要在上面编译。
+
 从源码安装：
 
 ```bash
@@ -380,6 +382,8 @@ scripts/release.sh --push      # 打 tag 并推送，剩下交给 CI
 ```
 
 脚本要求工作区干净、tag 不重复，版本号从代码里读而不是手敲。CI 在 tag 触发时还会比对 tag 和 `__version__`，不一致直接失败，版本号对不上的包发不出去。手动触发（`workflow_dispatch`）没有 tag 可比，会跳过这项检查。
+
+Linux 的两个 job 不用 runner 自带的 Python 打包，而是下载固定版本的 python-build-standalone 来用。原因：`actions/setup-python` 装的是基于镜像 glibc 编译的解释器，22.04 runner 出来的 `libpython3.12.so.1.0` 要求 `GLIBC_2.35`，在麒麟 V10（2.31）上连 `--version` 都跑不起来。python-build-standalone 不论宿主是什么都按 glibc 2.17 编译，所以下限由它决定。tag 和 sha256 都写死在 workflow 里：浮动版本会在某次重打包后悄悄把下限抬回去，而这只在别人的旧系统上才会暴露。`tests/test_cli.py` 读 workflow，防止哪天又退回用 runner 的 Python。
 
 ## 许可证
 
