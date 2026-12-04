@@ -108,7 +108,12 @@ def install(provider: Provider, version: str, *, quiet: bool = False) -> Path:
             if asset.format == "exe":
                 archive.copy_single(dest, staging, name=plan.single_name)
             else:
-                archive.extract(dest, staging, strip_top=plan.strip_top)
+                archive.extract(
+                    dest,
+                    staging,
+                    strip_top=plan.strip_top,
+                    components=plan.components,
+                )
 
             _verify_entrypoints(provider, version, staging)
 

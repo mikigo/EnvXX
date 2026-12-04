@@ -34,6 +34,7 @@ ToolSpec(
     default_entrypoint="uv",            # 不写时用 entrypoints[0]
     script_dirs=(),                     # 包管理器往里装脚本的目录，见下
     checksum="shasums_file",            # api_digest | shasums_file | sha256_file | none
+    search_limit=None,                  # 'search' 默认最多几行；None 列全部
 )
 ```
 
@@ -89,10 +90,12 @@ class FooProvider(VersionedProvider):
 `channel="prerelease"` 会让 `install` 不带版本号时跳过它（Go 的 rc、Python 的 `3.16.0a2` 都这么做）。`notes` 显示在 channel 列里（Node 用它显示 LTS 代号，xterm 用 `archived` 标记不可下载的旧版）。
 
 `Asset(url, filename, format, sha256=None, sha256_url=None, sha256_filename=None, size=None)`
-`format` 只能是 `"zip"`、`"tar.gz"`、`"exe"`（`exe` 表示单文件，如 AppImage）。目前 `archive.py` **不支持 `.tar.xz` 和 `.7z`**；要用这类格式得先扩展它。
+`format` 只能是 `"zip"`、`"tar.gz"`、`"tar.xz"`、`"exe"`（`exe` 表示单文件，如 AppImage）。`archive.py` **还不支持 `.7z`**；要用得先扩展它。`.tar.xz` 通过 `tarfile` 的 lzma 后端读，PyInstaller 会把它一起打进去（已实测）。
 
-`InstallPlan(version, asset, strip_top=True, single_name=None)`
+`InstallPlan(version, asset, strip_top=True, components=None, single_name=None)`
 `strip_top` 剥掉压缩包最外层目录。**先解包看清楚再决定**：uv 的包里是 `uv.exe` 直接在根，所以 `False`；bun 的包是 `bun-windows-x64/bun.exe`，所以 `True`。
+
+`components` 用于**按组件分目录打包**的 bundle，形如 `<product>/<component>/<file>`：只解出这几组件，并去掉组件那一层，让它们合并到根下。这是 Rust 独立安装包的形态（`envxx/providers/rust_provider.py`），它和 rust 自己的 `install.sh` 做的事一致：`rustc`、`cargo`、`rust-std-<target>`、`rust-mingw` 各自树下都有 `bin/`、`lib/`，必须合在一起。设了 `components` 就忽略 `strip_top`。不要用 `strip_top` 硬套——那样只会留下第一个组件的目录名。
 
 ## 覆盖入口路径
 
@@ -114,7 +117,7 @@ def entrypoint_candidates(self, name, version=None):
 
 | 工具 | x64 | arm64 |
 | --- | --- | --- |
-| Rust triple（uv、dufs、bat 等） | `x86_64-…` | `aarch64-…` |
+| Rust triple（uv、dufs、bat、rust 等） | `x86_64-…` | `aarch64-…` |
 | Go | `amd64` | `arm64` |
 | Node | `x64`／`win-x64` | `arm64`／`win-arm64` |
 | Adoptium | `x64` | `aarch64` |
@@ -151,6 +154,8 @@ def entrypoint_candidates(self, name, version=None):
 - `depth=2`：每行一个次版本（go 1.26/1.27、uv 0.12/0.13、bun 1.3/1.4）
 
 `search_all()` 默认返回完整目录，不用覆写，除非获取全量需要额外请求。
+
+`search_limit` 管的是 `search` 显示多少行：`None` 表示全列，`10` 表示只列最新 10 行并在末尾提示 `N more, use --all`。应用类（`kind="app"`）恒为 10，不用单独设。只在目录确实长到把最新版本埋掉时才设——例如 Rust 折叠后仍有 80 多行。
 
 ## 注册
 
@@ -217,7 +222,7 @@ envxx <tool>0.x --version         # 选择器形式，真的能跑
 大包（JDK 有 205MB）不用下完：
 
 - **zip**：用 Range 请求读最后几百 KB，解析中央目录里的文件名。
-- **tar.gz**：读头几兆解压，`tarfile.open(..., errorlevel=0)` 容错，能扫出前面几百个成员名。
+- **tar.gz / tar.xz**：读头几兆，用 `tarfile.open(fileobj=io.BytesIO(data), mode="r|gz")`（xz 用 `"r|xz"`）流式扫成员名；读到截断处会抛 `ReadError`，接住即可，前面已经拿到的成员名仍然有效。
 
 两条都能确认顶层目录名、二进制位置和是否带 Unix 权限位。写成一个临时脚本跑一次就行，不用提交。
 

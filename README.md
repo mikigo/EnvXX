@@ -65,9 +65,10 @@ envxx python3.11 -m pip install requests   # 本地没有 3.11 会先下载
 envxx node22 -v
 envxx go1.27 version
 envxx jdk21 --version
+envxx rust1.91 cargo --version
 ```
 
-工具名和版本连在一起写：`python3.11`、`node22`、`go1.27`、`jdk21`。别名也认：`golang1.27`、`java21`、`temurin21`、`nodejs22`。
+工具名和版本连在一起写：`python3.11`、`node22`、`go1.27`、`jdk21`、`rust1.91`。别名也认：`golang1.27`、`java21`、`temurin21`、`nodejs22`、`rustc1.91`。
 
 ## 支持的工具
 
@@ -81,6 +82,7 @@ envxx jdk21 --version
 | Node.js | `node22`、`node22.14.0` | `node`、`npm`、`npx` | nodejs.org LTS |
 | Go | `go1.27`、`go1.27.4` | `go`、`gofmt` | go.dev |
 | JDK | `jdk21`、`java21` | `java`、`javac`、`jar` | Adoptium Temurin |
+| Rust | `rust1.91`、`rust1.91.0` | `rustc`、`cargo`、`rustdoc`、`rustfmt`、`cargo-fmt`、`clippy-driver`、`cargo-clippy` | static.rust-lang.org 独立安装包 |
 
 ### 便携应用
 
@@ -153,7 +155,7 @@ envxx node -v                  # 参数会真的传给 node
 
 ### 其他入口
 
-Python 带 `pip`，Node 带 `npm`、`npx`，Go 带 `gofmt`：
+Python 带 `pip`，Node 带 `npm`、`npx`，Go 带 `gofmt`，Rust 带 `cargo` 和几个 `rust-*` 工具：
 
 ```bash
 envxx python3.11 pip install requests
@@ -253,7 +255,7 @@ my-project/.envxx/
 
 ```
 ~/.envxx/
-├── runtime/      python、node、go、jdk
+├── runtime/      python、node、go、jdk、rust
 ├── app/          claude、dufs、git、vscode……
 ├── downloads/    下载缓存，支持断点续传，跨项目共用
 ├── cache/        远端版本列表，缓存一天
@@ -272,9 +274,21 @@ my-project/.envxx/
 
 只列 17 以上的 LTS 线加上最新特性版本；Adoptium 还在发 Java 8 和 11，但默认摆出来只是噪音。默认版本是最新那个，要 LTS 得写 `jdk21`。macOS 上的包是 bundle，入口在 `Contents/Home/bin/java`，EnvXX 会自己找对。
 
+### Rust
+
+和 rustup 不同，这里装的是官方**独立安装包**（standalone），不是 rustup 管理的工具链：从 `static.rust-lang.org/dist` 下 `rust-<版本>-<host>.tar.xz`，只保留 `rustc`、`cargo`、`rust-std`、`rustfmt`、`clippy` 和（Windows GNU 上的）`rust-mingw` 这几个组件，按 rust 自己的 installer 那样合并到版本目录根下。`rust-docs`（约 600 MB）、LLVM 工具和 rust-analyzer 都不装，装完约 840 MB，删掉目录即卸载。
+
+Windows x64 用的是 **GNU** 目标（`x86_64-pc-windows-gnu`），它自带 mingw 链接器，装完就能 `rustc`/`cargo build`，不需要机器上先有 Visual Studio。Windows arm64 没有 GNU 构建，只能用 MSVC，链接需要本机有 Visual Studio C++ 工具链，和 rustup 的默认一样。
+
+每个平台能装的最早版本由上游发布决定：x64（Windows/Linux/macOS）和 Linux arm64 从 `1.19.0` 起有 `.tar.xz`；arm64 Windows 和 arm64 macOS 从 `1.49.0` 起才有构建。更早的版本不会出现在列表里，`install` 会直接报错而不是下到一半才 404。
+
+和 rustup 的另一个差别是**没有追加 target**：只有 host 自己的标准库。要交叉编译得自己补 `rust-std-<target>`。
+
 ### 版本显示
 
-版本多的工具（Go、JDK、Node）默认每个版本线只显示一行——`1.27.4` 而不是 1.27 的每个补丁。`search --all` 列出全部。
+版本多的工具（Go、JDK、Node、Rust）默认每个版本线只显示一行——`1.27.4` 而不是 1.27 的每个补丁，`search --all` 列出全部补丁。
+
+Rust 的历史有一百多行，即使折叠到每个版本线也只显示最前 10 行，末尾提示还剩多少；`envxx rust search --all` 是完整列表。这条 10 行上限由 provider 自己声明（`ToolSpec.search_limit`），其他运行时不设就不截断——Go 默认仍列出全部版本线。
 
 ### Git for Windows
 
@@ -319,9 +333,10 @@ envxx python3.11 black .
 | `ENVXX_GITHUB_API` | api.github.com |
 | `ENVXX_GITHUB_RAW` | raw.githubusercontent.com |
 | `ENVXX_NODE_DIST` | nodejs.org/dist |
+| `ENVXX_RUST_DIST` | static.rust-lang.org/dist |
 | `ENVXX_CCSWITCH_MIRROR` | CC Switch 自己的 CDN，默认 `dl.ccswitch.io` |
 
-Go 从 `dl.google.com` 下载，JDK 走 Adoptium 的 API，两者都不在镜像变量覆盖范围内。
+Go 从 `dl.google.com` 下载，JDK 走 Adoptium 的 API，两者都不在镜像变量覆盖范围内。Rust 的版本列表走 GitHub tags，下载和 sha256 校验文件走 `static.rust-lang.org`，所以 `ENVXX_GITHUB_API` 和 `ENVXX_RUST_DIST` 都可能要用上。
 
 ### 限流
 

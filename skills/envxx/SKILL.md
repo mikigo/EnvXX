@@ -1,8 +1,8 @@
 ---
 name: envxx
 description: |
-  使用 EnvXX 管理免安装的 Python、Node.js、Go、JDK 运行时，以及在 EnvXX 仓库里新增一个工具 provider。
-  当用户需要运行某个版本的 Python/Node/Go/Java、抱怨机器上没有装某种运行时、想把工具下载到本地目录而不是全局安装、
+  使用 EnvXX 管理免安装的 Python、Node.js、Go、JDK、Rust 运行时，以及在 EnvXX 仓库里新增一个工具 provider。
+  当用户需要运行某个版本的 Python/Node/Go/Java/Rust、抱怨机器上没有装某种运行时、想把工具下载到本地目录而不是全局安装、
   需要给项目单独准备一套运行时、或者问"这个项目怎么加一个新工具"时使用。也适用于用户提到 envxx 命令、~/.envxx 目录、
   项目级 .envxx、portable/免安装运行时、绿色版工具、多版本并存、或希望删掉一个目录就等于卸载的场景。
 allowed-tools:
@@ -35,10 +35,11 @@ EnvXX 把一个工具的**官方免安装版**下载到一个 store 目录，按
 envxx python3.11 -m pip install requests   # 没有 3.11 会先下载再执行
 envxx node22 -v
 envxx go1.27 version
+envxx rust1.91 cargo --version
 envxx claude                               # 应用类，写名字就行
 ```
 
-选择器把工具名和版本连在一起写：`python3.11`、`node22`、`go1.27`、`jdk21`。别名也认：`golang1.27` 等于 `go1.27`，`java21` 和 `temurin21` 等于 `jdk21`，`nodejs22` 等于 `node22`。裸写工具名（`envxx node`）走的是子命令帮助，不会执行。
+选择器把工具名和版本连在一起写：`python3.11`、`node22`、`go1.27`、`jdk21`、`rust1.91`。别名也认：`golang1.27` 等于 `go1.27`，`java21` 和 `temurin21` 等于 `jdk21`，`nodejs22` 等于 `node22`，`rustc1.91` 等于 `rust1.91`。裸写工具名（`envxx node`）走的是子命令帮助，不会执行。
 
 ### 管理子命令
 
@@ -53,6 +54,8 @@ envxx <tool> uninstall 3.11.18 # 应用类可简写 rm
 ```
 
 列表一律**新版本在前**。`search` 对版本多的工具每行只显示最新补丁（Go 显示 `1.27.4` 而不是 1.27 线的全部）。
+
+`rust search` 默认只列前 10 行，末尾提示 `N more, use --all`；`envxx rust search --all` 才是完整历史。这是 provider 在 `ToolSpec.search_limit` 里声明的事，其他运行时不设就不截断（`go search` 默认仍列出全部版本线）。
 
 版本号也可以直接跟在选择器后面，管理命令放在其后：
 
@@ -73,6 +76,7 @@ envxx python3.11 pip install requests
 envxx node22 npm run dev
 envxx node22 npx create-vite
 envxx go1.27 gofmt -l .
+envxx rust1.91 cargo build
 ```
 
 `envxx run` 是给脚本拼接用的等价写法：
@@ -97,7 +101,7 @@ envxx python3.11 black .
 
 ### 支持的工具
 
-运行时（可多版本并存）：`python`、`node`、`go`、`jdk`
+运行时（可多版本并存）：`python`、`node`、`go`、`jdk`、`rust`
 应用（留最新即可）：`claude`、`opencode`、`cc-switch`、`xterm`、`wt`、`notepad--`、`marktext`、`dbeaver`、`git`、`dufs`
 
 `xterm`、`wt`、`notepad--` 只有 Windows 版。`dbeaver` 支持 Windows 和 Linux，macOS 上会报不支持（官方只发 dmg）。`marktext` 三个平台都有。这些限制来自上游发了什么资产，不要假设它们跨平台。
@@ -105,6 +109,8 @@ envxx python3.11 black .
 `notepad--` 的 arm64 包只有部分版本附带，arm64 机器上能列的版本比 x64 少得多。`marktext` 的 v0.24 线还在 rc 阶段，会被过滤掉。
 
 Python 的版本目录来自 Astral 的官方索引，覆盖 3.8 到 3.16 的全部构建，所以 `envxx python3.8 ...` 这类老版本也能直接装。索引 20MB、缓存一天，第一次查询会慢一些。
+
+Rust 装的是官方**独立安装包**（不是 rustup）：`rust1.91` 直接给你 `rustc`、`cargo`、`rustdoc`、`rustfmt`、`cargo-fmt`、`clippy`。Windows x64 用 GNU 目标，自带 mingw 链接器，不用先装 Visual Studio；Windows arm64 只能 MSVC，需要本机有 VS C++ 工具链。x64 和 Linux arm64 最早能装到 1.19.0，arm64 的 Windows/macOS 最早 1.49.0，更早的版本列表里根本没有。没有 rustup 的 `rustup target add`，只有 host 自己的标准库。
 
 ### 只下载安装包的工具
 
@@ -151,7 +157,7 @@ Windows 用改名法替换（旧文件挪成 `.old`，下次启动清扫），�
 
 ### Store 位置
 
-全局 store 按类型分两个目录：`~/.envxx/runtime/`（python、node、go、jdk）和 `~/.envxx/app/`（其余所有）。`downloads/`、`cache/`、`.locks/` 也在全局，跨项目共用。
+全局 store 按类型分两个目录：`~/.envxx/runtime/`（python、node、go、jdk、rust）和 `~/.envxx/app/`（其余所有）。`downloads/`、`cache/`、`.locks/` 也在全局，跨项目共用。
 
 **只有运行时能进项目级。** 优先级：`ENVXX_HOME` → 从 cwd 向上找到的项目级 `.envxx`（仅 runtime） → `~/.envxx`。
 

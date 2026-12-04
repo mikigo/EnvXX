@@ -854,3 +854,53 @@ def test_manage_commands_are_not_listed_as_tools():
     names = {spec.name for spec in tool_specs()}
     for command in ("init", "set-env", "set-path", "bin"):
         assert command not in names
+
+
+def _stub_rust(monkeypatch, count=25):
+    from envxx.platforms import Platform
+    from envxx.providers.rust_provider import RustProvider
+    from envxx.providers.spec import VersionInfo
+
+    versions = [VersionInfo(version=f"1.{n}.0") for n in range(count)]
+
+    class Stub(RustProvider):
+        def _fetch_versions(self):
+            return list(reversed(versions))
+
+    monkeypatch.setattr("envxx.cli._provider", lambda spec: Stub(Platform("windows", "x64")))
+    return versions
+
+
+def test_rust_search_stops_at_ten_rows(monkeypatch, capsys):
+    # a runtime whose catalogue is long enough to bury the newest versions
+    _stub_rust(monkeypatch, count=25)
+    assert main(["rust", "search"]) == 0
+    printed = capsys.readouterr()
+    assert "1.24.0" in printed.out           # newest first
+    assert "1.15.0" in printed.out
+    assert "1.14.0" not in printed.out
+    assert "15 more, use --all" in printed.err
+
+
+def test_rust_search_all_shows_the_whole_catalogue(monkeypatch, capsys):
+    _stub_rust(monkeypatch, count=25)
+    assert main(["rust", "search", "--all"]) == 0
+    printed = capsys.readouterr()
+    assert "1.0.0" in printed.out
+    assert "more, use --all" not in printed.err
+
+
+def test_a_runtime_without_a_search_limit_lists_everything(monkeypatch, capsys):
+    # only a spec that asks for a cap gets one; Go is long but uncapped today
+    from envxx.platforms import Platform
+    from envxx.providers.go_provider import GoProvider
+    from envxx.providers.spec import VersionInfo
+
+    class Stub(GoProvider):
+        def _fetch_versions(self):
+            return [VersionInfo(version=f"1.{n}.0") for n in range(15)]
+
+    monkeypatch.setattr("envxx.cli._provider", lambda spec: Stub(Platform("windows", "x64")))
+    assert main(["go", "search"]) == 0
+    printed = capsys.readouterr()
+    assert "more, use --all" not in printed.err

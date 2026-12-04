@@ -14,6 +14,7 @@ from .node_provider import NodeProvider
 from .notepad_minus_minus_provider import NotepadMinusMinusProvider
 from .opencode_provider import OpencodeProvider
 from .python_provider import PythonProvider
+from .rust_provider import RustProvider
 from .sevenzip_provider import SevenZipProvider
 from .spec import Asset, EntryPoint, InstallPlan, ToolSpec, VersionInfo
 from .vscode_provider import VscodeProvider
@@ -26,6 +27,7 @@ _PROVIDER_TYPES: dict[str, type[Provider]] = {
     "node": NodeProvider,
     "go": GoProvider,
     "jdk": JdkProvider,
+    "rust": RustProvider,
     "claude": ClaudeProvider,
     "opencode": OpencodeProvider,
     "cc-switch": CcSwitchProvider,
@@ -78,6 +80,8 @@ __all__ = [
     "WecomProvider",
     "WechatProvider",
     "VscodeProvider",
+    "PythonProvider",
+    "RustProvider",
     "SevenZipProvider",
     "WindowsTerminalProvider",
     "provider_for",

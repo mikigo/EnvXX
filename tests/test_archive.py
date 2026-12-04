@@ -97,7 +97,68 @@ def test_tar_rejects_path_escape(tmp_path: Path):
         extract(archive, tmp_path / "out", strip_top=True)
 
 
-def test_vsix_is_treated_as_zip(tmp_path: Path):
+def test_tar_xz_is_supported(tmp_path: Path):
+    # Rust's standalone bundles are .tar.xz, which tarfile reads through lzma
+    archive = tmp_path / "rust.tar.xz"
+    with tarfile.open(archive, "w:xz") as tar:
+        info = tarfile.TarInfo("rust/bin/rustc")
+        info.size = 3
+        tar.addfile(info, io.BytesIO(b"exe"))
+
+    dest = tmp_path / "out"
+    extract(archive, dest, strip_top=True)
+    assert (dest / "bin" / "rustc").read_bytes() == b"exe"
+
+
+def _make_component_bundle(path: Path) -> None:
+    """A wrapper dir holding one directory per component, like Rust's bundle."""
+    with tarfile.open(path, "w:gz") as tar:
+        for name, data in [
+            ("product", None),
+            ("product/rustc", None),
+            ("product/rustc/bin/rustc", b"compiler"),
+            ("product/rustc/share/man/rustc.1", b"man"),
+            ("product/cargo", None),
+            ("product/cargo/bin/cargo", b"cargo"),
+            ("product/rust-std-host", None),
+            ("product/rust-std-host/lib/rustlib/host/lib", None),
+            ("product/rust-std-host/lib/rustlib/host/lib/libstd.rlib", b"std"),
+            ("product/rust-docs", None),
+            ("product/rust-docs/share/doc/index.html", b"huge"),
+            ("product/LICENSE-MIT", b"mit"),
+        ]:
+            info = tarfile.TarInfo(name)
+            if data is None:
+                info.type = tarfile.DIRTYPE
+                tar.addfile(info)
+            else:
+                info.size = len(data)
+                tar.addfile(info, io.BytesIO(data))
+
+
+def test_components_merge_at_the_root_and_drop_the_rest(tmp_path: Path):
+    """Rust's bundle groups files per component; each selected one lands at
+    the root, unselected components and the wrapper metadata are skipped."""
+    archive = tmp_path / "rust.tar.gz"
+    _make_component_bundle(archive)
+
+    dest = tmp_path / "out"
+    extract(
+        archive,
+        dest,
+        strip_top=False,
+        components=("rustc", "cargo", "rust-std-host"),
+    )
+
+    assert (dest / "bin" / "rustc").read_bytes() == b"compiler"
+    assert (dest / "bin" / "cargo").read_bytes() == b"cargo"
+    assert (dest / "lib" / "rustlib" / "host" / "lib" / "libstd.rlib").read_bytes() == b"std"
+    # the component directories themselves are gone, so the trees merged
+    assert not (dest / "rustc").exists()
+    assert not (dest / "product").exists()
+    # an unselected component and the root metadata are not installed
+    assert not (dest / "share" / "doc" / "index.html").exists()
+    assert not (dest / "LICENSE-MIT").exists()
     # VSCode extensions ship as zip containers with a .vsix name
     archive = tmp_path / "Anthropic.claude-code-2.1.325@win32-x64.vsix"
     with zipfile.ZipFile(archive, "w") as zf:

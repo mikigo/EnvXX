@@ -6,7 +6,7 @@ from typing import Literal
 from ..platforms import Platform
 
 Kind = Literal["runtime", "app"]
-AssetFormat = Literal["zip", "tar.gz", "exe"]
+AssetFormat = Literal["zip", "tar.gz", "tar.xz", "exe"]
 # sha256_file: raw hex at sha256_url; shasums_file: '<hex>  <name>' listing;
 # api_digest: digest carried in the API payload; none: unverified
 ChecksumKind = Literal["sha256_file", "shasums_file", "api_digest", "none"]
@@ -42,6 +42,10 @@ class ToolSpec:
     # Such specs usually declare no entrypoints.
     installer: bool = False
     checksum: ChecksumKind = "none"
+    # How many rows 'envxx <tool> search' shows before it stops and points at
+    # --all. None lists the whole catalogue. Only set it on a catalogue long
+    # enough that the default listing would otherwise bury the newest versions.
+    search_limit: int | None = None
 
     def __post_init__(self) -> None:
         if self.entrypoints and not self.default_entrypoint:
@@ -95,6 +99,11 @@ class InstallPlan:
     version: str
     asset: Asset
     strip_top: bool = True
+    # Extract only these components of a bundle that groups files per
+    # component under <product>/<component>/ (Rust's standalone tarballs).
+    # Their directory is folded away so the components merge at the root,
+    # which is what the product's own installer does. Overrides strip_top.
+    components: tuple[str, ...] | None = None
     # for single-file assets: store under this name instead of the asset's
     single_name: str | None = None
     post_install: list[str] = field(default_factory=list)

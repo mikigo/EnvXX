@@ -366,3 +366,11 @@ def test_get_json_uses_cache(tmp_path, monkeypatch):
     second = http.get_json("https://example.test/index.json", "test-index")
     assert first == second == {"tag_name": "20261110"}
     assert calls["n"] == 1
+
+
+def test_apply_mirror_rust_dist(monkeypatch):
+    monkeypatch.setenv("ENVXX_RUST_DIST", "https://mirror.example/rust/")
+    url = "https://static.rust-lang.org/dist/rust-1.91.0-x86_64-unknown-linux-gnu.tar.xz"
+    assert http.apply_mirror(url) == (
+        "https://mirror.example/rust/rust-1.91.0-x86_64-unknown-linux-gnu.tar.xz"
+    )

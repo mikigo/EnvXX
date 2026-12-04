@@ -48,10 +48,42 @@ def _strip_top(name: str) -> str:
     return "/".join(parts[1:])
 
 
-def _extract_tar(archive: Path, dest: Path, strip_top: bool) -> None:
+def _member_relpath(
+    name: str, strip_top: bool, components: tuple[str, ...] | None
+) -> str:
+    """Install path for one archive member, or '' to skip it.
+
+    'components' handles bundles that group files per component under a
+    wrapper directory (<product>/<component>/<file>), which is how Rust's
+    standalone tarballs are laid out: only the named components are kept, and
+    their directory is folded away so the components merge at the root the
+    same way their own installer merges them.
+
+    Iterating rather than getmembers() matters here: a Rust bundle carries
+    around 50k entries, most of them documentation we skip, and streaming
+    measured about twice as fast while holding no list in memory.
+    """
+    parts = [p for p in name.replace("\\", "/").split("/") if p not in ("", ".")]
+    if components is not None:
+        if len(parts) < 3 or parts[1] not in components:
+            return ""
+        return "/".join(parts[2:])
+    if strip_top:
+        if len(parts) <= 1:
+            return ""
+        return "/".join(parts[1:])
+    return "/".join(parts)
+
+
+def _extract_tar(
+    archive: Path,
+    dest: Path,
+    strip_top: bool,
+    components: tuple[str, ...] | None = None,
+) -> None:
     with tarfile.open(archive, "r:*") as tar:
-        for member in tar.getmembers():
-            name = _strip_top(member.name) if strip_top else member.name
+        for member in tar:
+            name = _member_relpath(member.name, strip_top, components)
             if not name:
                 continue
             target = _safe_target(dest, name)
@@ -118,14 +150,24 @@ def _extract_zip(archive: Path, dest: Path, strip_top: bool) -> None:
                     os.chmod(_fs(target), 0o755 if unix_mode & 0o111 else 0o644)
 
 
-def extract(archive: Path, dest: Path, strip_top: bool = True) -> None:
+def extract(
+    archive: Path,
+    dest: Path,
+    strip_top: bool = True,
+    components: tuple[str, ...] | None = None,
+) -> None:
+    """Unpack an archive into dest.
+
+    'components' selects components out of a per-component bundle (see
+    _member_relpath); with it set, strip_top is implied and ignored.
+    """
     os.makedirs(_fs(dest), exist_ok=True)
     name = archive.name.lower()
     # a .vsix is a zip container, which is how VSCode extensions ship
     if name.endswith((".zip", ".vsix")):
         _extract_zip(archive, dest, strip_top)
-    elif name.endswith((".tar.gz", ".tgz")):
-        _extract_tar(archive, dest, strip_top)
+    elif name.endswith((".tar.gz", ".tgz", ".tar.xz")):
+        _extract_tar(archive, dest, strip_top, components)
     else:
         raise ArchiveError(f"unsupported archive format: {archive.name}")
 

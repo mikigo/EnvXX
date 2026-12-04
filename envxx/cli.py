@@ -354,12 +354,17 @@ def _add_tool_commands(group: typer.Typer, spec: ToolSpec) -> None:
             infos = provider.search_all()
         else:
             infos = provider.display_versions()
-        # every catalogue is newest first, so an app list only needs trimming
+        # The catalogue is newest first, so a limit only ever trims the tail.
+        # Apps are capped because a settled application only needs the newest;
+        # a runtime is capped only when its spec asks for it, since a long
+        # runtime history (Rust ships a patch release per line) is just as
+        # unreadable and --all is right there.
         installed = set(_installed_versions(provider))
         hidden = 0
-        if spec.kind == "app" and not all_versions and len(infos) > SEARCH_LIMIT:
-            hidden = len(infos) - SEARCH_LIMIT
-            infos = infos[:SEARCH_LIMIT]
+        limit = SEARCH_LIMIT if spec.kind == "app" else spec.search_limit
+        if limit is not None and not all_versions and len(infos) > limit:
+            hidden = len(infos) - limit
+            infos = infos[:limit]
 
         table = Table(title=f"{spec.name} available", header_style="bold")
         table.add_column("version")

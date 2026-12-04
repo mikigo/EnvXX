@@ -5,6 +5,7 @@ import pytest
 from envxx.platforms import Platform
 from envxx.providers.go_provider import GoProvider
 from envxx.providers.jdk_provider import JdkProvider
+from envxx.providers.rust_provider import RustProvider, _components
 
 
 @pytest.fixture
@@ -270,3 +271,125 @@ def test_jdk_needs_contents_home_on_macos():
     ]
 
 
+
+
+# -- rust --------------------------------------------------------------------
+# rust-lang/rust tags stable releases as bare version numbers; the page also
+# carries the odd branch tag that must not turn into an installable version
+_RUST_TAGS = [
+    {"name": "1.100.1"}, {"name": "1.100.0"}, {"name": "1.99.1"},
+    {"name": "1.99.0"}, {"name": "1.91.0"}, {"name": "1.50.0"},
+    {"name": "1.49.0"}, {"name": "1.19.0"}, {"name": "1.18.0"},
+    {"name": "1.10.0"}, {"name": "1.0.0"},
+    {"name": "release-0.7"}, {"name": "1.0.0-beta"}, {"name": "beta"},
+]
+
+
+def _rust(plat, monkeypatch):
+    monkeypatch.setattr(
+        "envxx.http.get_json",
+        lambda url, *a, **k: _RUST_TAGS if "page=1" in url else [],
+    )
+    return RustProvider(plat)
+
+
+def test_rust_versions_are_bare_numbers_newest_first(win, monkeypatch):
+    versions = [info.version for info in _rust(win, monkeypatch).search()]
+    assert versions[0] == "1.100.1"
+    # branch tags and prereleases are not installable versions
+    assert "release-0.7" not in versions
+    assert "1.0.0-beta" not in versions
+    assert "beta" not in versions
+
+
+def test_rust_display_collapses_to_one_row_per_minor_line(win, monkeypatch):
+    provider = _rust(win, monkeypatch)
+    assert [info.version for info in provider.display_versions()][:4] == [
+        "1.100.1", "1.99.1", "1.91.0", "1.50.0",
+    ]
+
+
+def test_rust_default_version_is_the_newest(win, monkeypatch):
+    assert _rust(win, monkeypatch).default_version() == "1.100.1"
+
+
+@pytest.mark.parametrize(
+    "plat,arch,triple",
+    [
+        ("windows", "x64", "x86_64-pc-windows-gnu"),
+        ("windows", "arm64", "aarch64-pc-windows-msvc"),
+        ("linux", "x64", "x86_64-unknown-linux-gnu"),
+        ("linux", "arm64", "aarch64-unknown-linux-gnu"),
+        ("macos", "x64", "x86_64-apple-darwin"),
+        ("macos", "arm64", "aarch64-apple-darwin"),
+    ],
+)
+def test_rust_plan_targets_the_host_triple(plat, arch, triple):
+    provider = RustProvider(Platform(plat, arch))
+    provider._versions = []
+    plan = provider.plan("1.91.0")
+    name = f"rust-1.91.0-{triple}.tar.xz"
+    assert plan.asset.filename == name
+    assert plan.asset.url == f"https://static.rust-lang.org/dist/{name}"
+    assert plan.asset.format == "tar.xz"
+    assert plan.asset.sha256_url == f"https://static.rust-lang.org/dist/{name}.sha256"
+
+
+def test_rust_plan_merges_the_component_tree_at_the_root():
+    plan = RustProvider(Platform("windows", "x64")).plan("1.91.0")
+    # the bundle groups files as <bundle>/<component>/<file>; the selected
+    # components are merged, so strip_top must not strip a component name
+    assert plan.strip_top is False
+    assert plan.components == (
+        "rustc", "cargo", "rust-std-x86_64-pc-windows-gnu", "rust-mingw",
+        "rustfmt-preview", "clippy-preview",
+    )
+
+
+def test_rust_linux_components_skip_rust_mingw():
+    assert "rust-mingw" not in _components("x86_64-unknown-linux-gnu")
+    assert "rust-mingw" in _components("x86_64-pc-windows-gnu")
+
+
+def test_rust_hides_versions_that_predate_the_platform_build(win, monkeypatch):
+    # 1.18.0 has a bundle for the x64 hosts, but 1.49.0 is where arm64 began,
+    # so the same catalogue shows different floors per platform
+    x64 = [info.version for info in _rust(win, monkeypatch).search()]
+    assert "1.19.0" in x64
+    assert "1.18.0" not in x64
+
+    mac = Platform("macos", "arm64")
+    monkeypatch.setattr(
+        "envxx.http.get_json",
+        lambda url, *a, **k: _RUST_TAGS if "page=1" in url else [],
+    )
+    arm = [info.version for info in RustProvider(mac).search()]
+    assert "1.49.0" in arm
+    assert "1.19.0" not in arm
+
+
+def test_rust_plan_refuses_a_version_with_no_bundle_for_this_platform():
+    from envxx.errors import VersionNotFound
+
+    provider = RustProvider(Platform("macos", "arm64"))
+    provider._versions = []
+    with pytest.raises(VersionNotFound):
+        provider.plan("1.19.0")
+
+
+def test_rust_entrypoints_live_in_bin(win, linux):
+    assert RustProvider(win).entrypoint_candidates("rustc") == [
+        "bin/rustc.exe", "bin/rustc",
+    ]
+    assert RustProvider(linux).entrypoint_candidates("cargo") == ["bin/cargo"]
+
+
+def test_rust_is_registered_as_a_runtime():
+    from envxx.providers import provider_for, tool_specs
+
+    by_name = {spec.name: spec for spec in tool_specs()}
+    assert by_name["rust"].kind == "runtime"
+    assert by_name["rust"].checksum == "sha256_file"
+    assert isinstance(
+        provider_for("rust", Platform("windows", "x64")), RustProvider
+    )

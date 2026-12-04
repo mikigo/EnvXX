@@ -28,6 +28,7 @@ _MIRRORS = (
     ("https://github.com/", "ENVXX_GITHUB_MIRROR"),
     ("https://raw.githubusercontent.com/", "ENVXX_GITHUB_RAW"),
     ("https://nodejs.org/dist/", "ENVXX_NODE_DIST"),
+    ("https://static.rust-lang.org/dist/", "ENVXX_RUST_DIST"),
 )
 
 # Release assets some projects republish under their own CDN. The CDN keeps
