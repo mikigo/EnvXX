@@ -144,7 +144,7 @@ envxx bin                      # 列出已生成的命令
 - `set-path` 默认**前置**，新加的目录才有机会生效；`--append` 放末尾。
 - 已存在的条目不重排，重复执行是幂等的。
 - shim 永远指向**全局** store：PATH 是机器级的，指向项目会在项目删除后失效。项目内对 runtime 执行 `set-path` 会报错，这是有意的。
-- `set-path --remove` 删除 shim 或从 PATH 摘除目录；`envxx unset-path <dir>` 是它摘目录的专用写法，动词和 `set-env --unset` 一致。
+- `set-path --remove` 删除 shim 或从 PATH 摘除目录；`envxx unset-path <dir>` 是它摘目录的专用写法，动词和 `envxx unset-env` 一致。
 
 ### 更新 envxx 自己
 
@@ -154,7 +154,7 @@ Windows 用改名法替换（旧文件挪成 `.old`，下次启动清扫），�
 
 ### 环境变量
 
-`envxx set-env NAME VALUE` 写用户级环境变量（Windows 注册表、POSIX shell rc），`--unset` 删除，`--list` 查看。`PATH` 会被拒绝，必须用 `set-path` 以免整条覆盖。
+`envxx set-env NAME VALUE` 写用户级环境变量（Windows 注册表、POSIX shell rc），`envxx unset-env NAME` 删除（`set-env --unset` 仍然可用），`--list` 查看。`PATH` 会被拒绝，必须用 `set-path` 以免整条覆盖。
 
 写入后**已开的终端不会自动生效**，这是操作系统机制。提示里会给出立即刷新的命令。
 

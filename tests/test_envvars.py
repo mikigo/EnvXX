@@ -57,6 +57,44 @@ def test_set_env_refuses_path_in_any_case():
         envvars.set_env("Path", "C:/only/this")
 
 
+def test_unset_env_removes_a_variable(monkeypatch, capsys):
+    from envxx.cli import main
+
+    calls = []
+    monkeypatch.setattr(
+        "envxx.cli.envvars.unset_env",
+        lambda name, system=False: calls.append((name, system)) or True,
+    )
+    monkeypatch.setattr("envxx.cli._remind_new_shell", lambda: None)
+
+    assert main(["unset-env", "FOO"]) == 0
+    assert calls == [("FOO", False)]
+    assert "unset FOO" in capsys.readouterr().out
+
+
+def test_unset_env_dry_run_writes_nothing(monkeypatch, capsys):
+    from envxx.cli import main
+
+    calls = []
+    monkeypatch.setattr(
+        "envxx.cli.envvars.unset_env",
+        lambda name, system=False: calls.append(name) or True,
+    )
+
+    assert main(["unset-env", "FOO", "--dry-run"]) == 0
+    assert calls == []
+    assert "would unset FOO" in capsys.readouterr().out
+
+
+def test_unset_env_needs_a_name(capsys):
+    from envxx.cli import main
+
+    assert main(["unset-env"]) == 1
+    assert _unwrapped("usage: envxx unset-env") in _unwrapped(
+        capsys.readouterr().err
+    )
+
+
 # -- backups -----------------------------------------------------------------
 def test_every_write_records_the_previous_value(home, monkeypatch):
     monkeypatch.setattr(envvars, "_win_write", lambda n, v, s: None)

@@ -1080,6 +1080,25 @@ def set_env_cmd(
     _remind_new_shell()
 
 
+@app.command("unset-env")
+def unset_env_cmd(
+    name: str | None = typer.Argument(None, help="variable name"),
+    system: bool = typer.Option(
+        False, "--system", help="for every user (needs admin)"
+    ),
+    dry_run: bool = typer.Option(False, "--dry-run", help="print the change only"),
+) -> None:
+    """Remove a permanent environment variable set by envxx."""
+    if not name:
+        raise UsageError("usage: envxx unset-env NAME [--system] [--dry-run]")
+    if dry_run:
+        out.print(f"would unset {name}")
+        return
+    gone = envvars.unset_env(name, system=system)
+    out.print(f"unset {name}" if gone else f"{name} was not set by envxx")
+    _remind_new_shell()
+
+
 def _edit_path(
     path: str | None,
     *,

@@ -219,7 +219,8 @@ Windows 上正在运行的 exe 不能覆盖，但可以改名：旧文件先挪�
 
 ```bash
 envxx set-env FOO bar          # 用户级：Windows 写注册表，其他平台写 shell rc
-envxx set-env FOO --unset      # 删除
+envxx unset-env FOO            # 删除（等价 set-env FOO --unset）
+envxx set-env FOO --unset      # 旧写法，仍然可用
 envxx set-env --list           # 看 envxx 设过哪些
 ```
 
