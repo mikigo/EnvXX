@@ -3,8 +3,6 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Literal
 
-from ..platforms import Platform
-
 Kind = Literal["runtime", "app"]
 AssetFormat = Literal["zip", "tar.gz", "tar.xz", "exe"]
 # sha256_file: raw hex at sha256_url; shasums_file: '<hex>  <name>' listing;
@@ -80,6 +78,10 @@ class Asset:
     sha256_url: str | None = None
     sha256_filename: str | None = None
     size: int | None = None
+    # The path segment a rewrite-style download mirror uses in place of the
+    # git tag. git-for-windows names its release 'Git for Windows v2.56.1'
+    # where the tag is 'v2.56.1'; None means the tag from the URL.
+    mirror_ref: str | None = None
 
 
 @dataclass(frozen=True)
@@ -98,6 +100,11 @@ class InstallPlan:
 
     version: str
     asset: Asset
+    # Parts fetched separately and unpacked into one directory. Rust is the
+    # case: static.rust-lang.org publishes every component as its own tarball
+    # (~151 MB in all) where the prebuilt bundle is ~290 MB, and only the
+    # components are installed anyway. The first part is the plan's asset.
+    assets: tuple[Asset, ...] = ()
     strip_top: bool = True
     # Extract only these components of a bundle that groups files per
     # component under <product>/<component>/ (Rust's standalone tarballs).
@@ -112,3 +119,7 @@ class InstallPlan:
     # is fetched into downloads/ and the path printed, so the user can run
     # the installer themselves.
     download_only: bool = False
+
+    def all_assets(self) -> tuple[Asset, ...]:
+        """Every file the install needs, in download order."""
+        return self.assets or (self.asset,)

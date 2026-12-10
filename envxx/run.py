@@ -18,14 +18,11 @@ def _prepare_argv(exe: Path, args: list[str]) -> list[str]:
     return [str(exe), *args]
 
 
-def env_for(provider: Provider, version: str) -> dict[str, str]:
+def env_for(provider: Provider, version: str, *, scope: str | None = None) -> dict[str, str]:
     """Child env with the version's launcher dirs prepended to PATH."""
     env = dict(os.environ)
     root = store.version_dir(
-        provider.spec.name,
-        version,
-        kind=provider.spec.kind,
-        scoped=provider.spec.kind == "runtime",
+        provider.spec.name, version, kind=provider.spec.kind, scope=scope
     )
     prefixes = []
     for sub in ("Scripts", "bin"):
@@ -45,7 +42,7 @@ def resolve_command(
     version: str,
     entrypoint: str | None = None,
     *,
-    global_only: bool = False,
+    scope: str | None = None,
 ) -> tuple[Path, list[str]]:
     """Return (executable, leading args) for an entrypoint.
 
@@ -54,28 +51,28 @@ def resolve_command(
     then '<default launcher> -m <module>' when the tool ships no launcher file
     at all (pip in python-build-standalone install_only archives).
 
-    'global_only' skips a project store; a shim needs that because PATH
-    outlives any one checkout.
+    'scope' says which store holds this version. It is passed in because the
+    caller already picked one -- run() prefers the project copy and falls back
+    to the global one -- and searching the other store would report a present
+    executable as missing.
     """
     name = entrypoint or provider.spec.default_entrypoint
 
     if provider.spec.declared_entrypoint(name) is not None:
-        exe = provider.entrypoint_path(version, name, global_only=global_only)
+        exe = provider.entrypoint_path(version, name, scope=scope)
         if exe.exists():
             return exe, []
 
         fallback = provider.module_fallback(name)
         if fallback:
             launcher_name, module = fallback
-            launcher = provider.entrypoint_path(
-                version, launcher_name, global_only=global_only
-            )
+            launcher = provider.entrypoint_path(version, launcher_name, scope=scope)
             if launcher.exists():
                 return launcher, ["-m", module]
 
         raise InstallError(f"{provider.spec.name} {version} has no {name} at {exe}")
 
-    script = provider.script_path(version, name)
+    script = provider.script_path(version, name, scope=scope)
     if script is not None:
         return script, []
 
@@ -94,13 +91,16 @@ def run(
     version: str,
     args: list[str],
     entrypoint: str | None = None,
+    *,
+    scope: str | None = None,
 ) -> int:
-    exe, leading = resolve_command(provider, version, entrypoint)
+    exe, leading = resolve_command(provider, version, entrypoint, scope=scope)
     args = provider.augment_args(version, args)
 
     try:
         completed = subprocess.run(
-            _prepare_argv(exe, [*leading, *args]), env=env_for(provider, version)
+            _prepare_argv(exe, [*leading, *args]),
+            env=env_for(provider, version, scope=scope),
         )
     except KeyboardInterrupt:
         return 130
@@ -109,6 +109,12 @@ def run(
     return completed.returncode
 
 
-def which(provider: Provider, version: str, entrypoint: str | None = None) -> str:
-    exe, leading = resolve_command(provider, version, entrypoint)
+def which(
+    provider: Provider,
+    version: str,
+    entrypoint: str | None = None,
+    *,
+    scope: str | None = None,
+) -> str:
+    exe, leading = resolve_command(provider, version, entrypoint, scope=scope)
     return " ".join([str(exe), *leading])

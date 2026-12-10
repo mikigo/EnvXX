@@ -35,12 +35,15 @@ PYTHON_SPEC = ToolSpec(
     checksum="api_digest",
 )
 
-# preference order when several variants exist for one version
+# Preference order when several variants exist for one version. The stripped
+# build is the same interpreter without the debug symbols: about half the
+# download (25 MB against 49 MB for 3.11 on Windows), and symbols are of no
+# use to a runtime whose job is to execute scripts.
 _VARIANT_ORDER = (
-    "install_only",
     "install_only_stripped",
-    "shared+install_only",
+    "install_only",
     "shared+install_only_stripped",
+    "shared+install_only",
 )
 
 _PRERELEASE_RE = re.compile(r"[a-z]")

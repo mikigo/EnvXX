@@ -81,7 +81,7 @@ def _install_with_fake(monkeypatch, provider, version="3.11.18"):
     from envxx import http
     from envxx.install import install
 
-    def fake_download(url, dest, expected=None, show_progress=True, resume=True):
+    def fake_download(url, dest, expected=None, show_progress=True, resume=True, ref=None):
         provider.downloads += 1
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(_fake_tarball_with(provider.entry))

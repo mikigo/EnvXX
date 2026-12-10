@@ -268,7 +268,7 @@ def test_require_installed_only_considers_the_global_store(home, monkeypatch):
 
 
 # -- project scope and shims -------------------------------------------------
-def test_set_path_refuses_a_project_scoped_runtime(tmp_path, monkeypatch, capsys):
+def test_set_path_refuses_a_project_only_runtime(tmp_path, monkeypatch, capsys):
     """A shim is a PATH entry; PATH outlives the checkout it was made in."""
     from envxx.cli import main
 
@@ -282,7 +282,8 @@ def test_set_path_refuses_a_project_scoped_runtime(tmp_path, monkeypatch, capsys
 
     assert main(["python3.10", "set-path"]) == 1
     printed = capsys.readouterr()
-    assert "project-scoped" in printed.err
+    assert "no global install" in printed.err
+    assert "install -g" in printed.err
     assert not (tmp_path / "home" / "bin").exists()
 
 
@@ -319,6 +320,7 @@ def test_set_path_adds_the_bin_directory_when_it_is_missing(
 
     folder = shims.shim_dir()
     folder.mkdir(parents=True)
+    (tmp_path / "home" / "runtime" / "python" / "3.10.22").mkdir(parents=True)
     monkeypatch.setattr(
         shims, "require_installed", lambda provider, version: "3.10.22"
     )
@@ -352,6 +354,7 @@ def test_set_path_leaves_a_bin_directory_already_on_path_alone(
 
     folder = shims.shim_dir()
     folder.mkdir(parents=True)
+    (tmp_path / "home" / "runtime" / "python" / "3.10.22").mkdir(parents=True)
     monkeypatch.setattr(
         shims, "require_installed", lambda provider, version: "3.10.22"
     )
@@ -385,6 +388,7 @@ def test_a_failed_path_write_still_reports_the_created_shim(
 
     folder = shims.shim_dir()
     folder.mkdir(parents=True)
+    (tmp_path / "home" / "runtime" / "python" / "3.10.22").mkdir(parents=True)
     monkeypatch.setattr(
         shims, "require_installed", lambda provider, version: "3.10.22"
     )

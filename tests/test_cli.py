@@ -319,7 +319,7 @@ def test_claude_flag_run_dispatches_to_the_binary(monkeypatch):
     monkeypatch.setattr("envxx.cli._provider", lambda spec: type(
         "P", (), {"spec": spec, "resolve": lambda self, q: "2.1.325"}
     )())
-    monkeypatch.setattr("envxx.cli.runner.run", lambda p, v, a, entrypoint=None: calls.append((v, a, entrypoint)) or 0)
+    monkeypatch.setattr("envxx.cli.runner.run", lambda p, v, a, entrypoint=None, scope=None: calls.append((v, a, entrypoint)) or 0)
     monkeypatch.setattr("envxx.cli.store.installed_versions", lambda name, kind="app", scoped=False: ["2.1.325"])
 
     assert _dispatch_run("claude", ["--version"]) == 0
@@ -350,7 +350,7 @@ def test_dispatch_run_reads_a_launcher_before_the_default(
     )())
     monkeypatch.setattr(
         "envxx.cli.runner.run",
-        lambda p, v, a, entrypoint=None: calls.append((v, a, entrypoint)) or 0,
+        lambda p, v, a, entrypoint=None, scope=None: calls.append((v, a, entrypoint)) or 0,
     )
     monkeypatch.setattr("envxx.cli.store.installed_versions", lambda name, kind="app", scoped=False: ["22.23.5"])
 
@@ -368,7 +368,7 @@ def test_python_entrypoint_shorthand(monkeypatch):
     )())
     monkeypatch.setattr(
         "envxx.cli.runner.run",
-        lambda p, v, a, entrypoint=None: calls.append((v, a, entrypoint)) or 0,
+        lambda p, v, a, entrypoint=None, scope=None: calls.append((v, a, entrypoint)) or 0,
     )
     monkeypatch.setattr("envxx.cli.store.installed_versions", lambda name, kind="app", scoped=False: ["3.11.18"])
 
@@ -414,7 +414,7 @@ def test_console_script_installed_by_pip_is_found(
     calls = []
     monkeypatch.setattr(
         "envxx.cli.runner.run",
-        lambda p, v, a, entrypoint=None: calls.append((v, a, entrypoint)) or 0,
+        lambda p, v, a, entrypoint=None, scope=None: calls.append((v, a, entrypoint)) or 0,
     )
     monkeypatch.setattr("envxx.cli.store.installed_versions", lambda name, kind="app", scoped=False: [version])
 
@@ -525,10 +525,11 @@ def test_a_selector_before_a_script_still_runs_it(monkeypatch):
     calls = []
     monkeypatch.setattr(
         cli.runner, "run",
-        lambda p, v, a, entrypoint=None: calls.append((v, a, entrypoint)) or 0,
+        lambda p, v, a, entrypoint=None, scope=None: calls.append((v, a, entrypoint)) or 0,
     )
     monkeypatch.setattr(
-        "envxx.cli._ensure_installed", lambda provider, query: "3.12.16"
+        "envxx.cli._ensure_installed",
+        lambda provider, query, global_=False: ("3.12.16", "project"),
     )
 
     assert cli.main(["python3.12", "script.py", "--flag"]) == 0
@@ -558,7 +559,7 @@ def test_version_does_not_reach_a_tool(monkeypatch):
     calls = []
     monkeypatch.setattr(
         cli.runner, "run",
-        lambda p, v, a, entrypoint=None: calls.append((v, a, entrypoint)) or 0,
+        lambda p, v, a, entrypoint=None, scope=None: calls.append((v, a, entrypoint)) or 0,
     )
     assert cli.main(["--version"]) == 0
     assert calls == []
@@ -848,11 +849,11 @@ def test_each_tool_lands_in_the_panel_matching_its_kind():
 
 
 def test_manage_commands_are_not_listed_as_tools():
-    """init, set_env and the rest belong to envxx, not to any provider."""
+    """set_env and the rest belong to envxx, not to any provider."""
     from envxx.providers import tool_specs
 
     names = {spec.name for spec in tool_specs()}
-    for command in ("init", "set-env", "set-path", "bin"):
+    for command in ("set-env", "set-path", "bin"):
         assert command not in names
 
 
@@ -904,3 +905,166 @@ def test_a_runtime_without_a_search_limit_lists_everything(monkeypatch, capsys):
     assert main(["go", "search"]) == 0
     printed = capsys.readouterr()
     assert "more, use --all" not in printed.err
+
+
+# -- project and global scope ------------------------------------------------
+def _store_with(root: Path, kind: str, tool: str, version: str) -> Path:
+    folder = root / kind / tool / version
+    folder.mkdir(parents=True)
+    return folder
+
+
+def test_install_defaults_to_the_project(tmp_path, monkeypatch):
+    from envxx import install as installer
+
+    work = tmp_path / "proj"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    monkeypatch.delenv(store.HOME_ENV, raising=False)
+    monkeypatch.setattr(store.Path, "home", classmethod(lambda cls: tmp_path / "user"))
+
+    seen: list[str] = []
+
+    def fake_install(provider, version, *, quiet=False, scope=None):
+        seen.append(scope)
+        return store.install_root("runtime", scope == "project") / "runtime" / "x"
+
+    monkeypatch.setattr(installer, "install", fake_install)
+    monkeypatch.setattr("envxx.cli._provider", lambda spec: type(
+        "P", (), {"spec": spec, "resolve": lambda self, q: "3.12.9"}
+    )())
+
+    from envxx.cli import main
+
+    assert main(["python", "install", "3.12"]) == 0
+    assert seen == ["project"]
+
+    assert main(["python", "install", "3.12", "-g"]) == 0
+    assert seen == ["project", "global"]
+
+
+def test_run_prefers_the_project_copy_then_the_global_one(tmp_path, monkeypatch):
+    from envxx.cli import _ensure_installed
+    from envxx.platforms import Platform
+    from envxx.providers.python_provider import PythonProvider
+
+    work = tmp_path / "proj"
+    home = work / store.PROJECT_DIR
+    home.mkdir(parents=True)
+    (home / store.MARKER).write_text("{}", encoding="utf-8")
+    _store_with(home, "runtime", "python", "3.11.18")
+    _store_with(tmp_path / "user" / store.PROJECT_DIR, "runtime", "python", "3.12.9")
+    monkeypatch.chdir(work)
+    monkeypatch.delenv(store.HOME_ENV, raising=False)
+    monkeypatch.setattr(store.Path, "home", classmethod(lambda cls: tmp_path / "user"))
+
+    provider = PythonProvider(Platform("windows", "x64"))
+    provider._versions = []
+
+    # a checkout that installed its own copy did so deliberately
+    assert _ensure_installed(provider, "3") == ("3.11.18", "project")
+    # --global ignores it
+    assert _ensure_installed(provider, "3", global_=True) == ("3.12.9", "global")
+
+
+def test_a_run_with_no_project_copy_falls_back_to_global(tmp_path, monkeypatch):
+    from envxx.cli import _ensure_installed
+    from envxx.platforms import Platform
+    from envxx.providers.python_provider import PythonProvider
+
+    work = tmp_path / "proj"
+    home = work / store.PROJECT_DIR
+    home.mkdir(parents=True)
+    (home / store.MARKER).write_text("{}", encoding="utf-8")
+    _store_with(tmp_path / "user" / store.PROJECT_DIR, "runtime", "python", "3.12.9")
+    monkeypatch.chdir(work)
+    monkeypatch.delenv(store.HOME_ENV, raising=False)
+    monkeypatch.setattr(store.Path, "home", classmethod(lambda cls: tmp_path / "user"))
+
+    provider = PythonProvider(Platform("windows", "x64"))
+    provider._versions = []
+
+    # a global runtime already on the machine is not downloaded a second time
+    assert _ensure_installed(provider, None) == ("3.12.9", "global")
+
+
+def test_global_flag_before_the_tool_is_understood(monkeypatch):
+    from envxx import cli
+
+    calls = []
+    monkeypatch.setattr(
+        cli, "_dispatch_run",
+        lambda token, rest, global_=False: calls.append((token, rest, global_)) or 0,
+    )
+    monkeypatch.setattr(cli, "_migrate_any_store", lambda: None)
+    monkeypatch.setattr(cli, "selfupdate", type(
+        "S", (), {"sweep_stale": staticmethod(lambda: None)}
+    ))
+
+    assert cli.main(["-g", "python3.11", "x.py"]) == 0
+    assert calls == [("python3.11", ["x.py"], True)]
+
+
+def test_global_flag_after_the_tool_is_understood(monkeypatch):
+    from envxx import cli
+
+    calls = []
+    monkeypatch.setattr(
+        cli, "_dispatch_run",
+        lambda token, rest, global_=False: calls.append((token, rest, global_)) or 0,
+    )
+    monkeypatch.setattr(cli, "_migrate_any_store", lambda: None)
+    monkeypatch.setattr(cli, "selfupdate", type(
+        "S", (), {"sweep_stale": staticmethod(lambda: None)}
+    ))
+
+    assert cli.main(["python3.11", "-g", "x.py"]) == 0
+    assert calls == [("python3.11", ["x.py"], True)]
+
+
+def test_a_tool_flag_that_is_not_global_is_passed_through(monkeypatch):
+    from envxx import cli
+
+    calls = []
+    monkeypatch.setattr(
+        cli, "_dispatch_run",
+        lambda token, rest, global_=False: calls.append((token, rest, global_)) or 0,
+    )
+    monkeypatch.setattr(cli, "_migrate_any_store", lambda: None)
+    monkeypatch.setattr(cli, "selfupdate", type(
+        "S", (), {"sweep_stale": staticmethod(lambda: None)}
+    ))
+
+    # past the first argument, '-v' belongs to the tool
+    assert cli.main(["node22", "-v"]) == 0
+    assert calls == [("node22", ["-v"], False)]
+
+
+def test_global_flag_reaches_a_manage_command(monkeypatch):
+    """Manage commands are parsed by Typer, so the flag must survive in argv."""
+    from envxx import cli
+
+    seen = []
+    fake = type("S", (), {
+        "sweep_stale": staticmethod(lambda: None),
+        "notice": staticmethod(lambda: None),
+    })
+    monkeypatch.setattr(
+        cli, "app",
+        lambda args=None, standalone_mode=True: seen.append(list(args)) or 0,
+    )
+    monkeypatch.setattr(cli, "_migrate_any_store", lambda: None)
+    monkeypatch.setattr(cli, "selfupdate", fake)
+
+    assert cli.main(["-g", "node", "list"]) == 0
+    assert cli.main(["node", "-g", "install", "22"]) == 0
+    assert seen == [
+        ["node", "list", "-g"],
+        ["node", "install", "-g", "22"],
+    ]
+
+
+def test_init_is_gone():
+    from envxx.cli import main
+
+    assert main(["init"]) != 0

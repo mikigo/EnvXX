@@ -86,6 +86,18 @@ def _components(triple: str) -> tuple[str, ...]:
     return tuple(names)
 
 
+# Component name (as the directory inside the tarball) -> the name it is
+# published under. Most are their own file; the two previews drop the suffix.
+def _tar_names(triple: str) -> tuple[tuple[str, str], ...]:
+    """(file prefix, component directory) for each tarball to fetch."""
+    names = [("rustc", "rustc"), ("cargo", "cargo"), ("rust-std", f"rust-std-{triple}")]
+    if triple.endswith("pc-windows-gnu"):
+        names.append(("rust-mingw", "rust-mingw"))
+    names.append(("rustfmt", "rustfmt-preview"))
+    names.append(("clippy", "clippy-preview"))
+    return tuple(names)
+
+
 class RustProvider(VersionedProvider):
     """The official portable Rust toolchain, without rustup."""
 
@@ -134,28 +146,40 @@ class RustProvider(VersionedProvider):
         return latest_per_line(self.search(), depth=2)
 
     # -- install ---------------------------------------------------------
-    def _asset_name(self, version: str) -> tuple[str, str]:
+    def _check_floor(self, version: str) -> str:
         triple, floor = self._host()
         if version_key(version) < floor:
             raise VersionNotFound(
                 f"rust {version} predates the standalone builds for "
                 f"{self.platform.tag} (first is {'.'.join(map(str, floor))})"
             )
-        return triple, f"rust-{version}-{triple}.tar.xz"
+        return triple
 
     def plan(self, version: str) -> InstallPlan:
-        triple, filename = self._asset_name(version)
+        """One tarball per component rather than the whole bundle.
+
+        The bundle is ~290 MB and carries rust-docs and the llvm tooling that
+        this tool does not install; the components it does install add up to
+        ~151 MB, and they are fetched over several connections besides.
+        Each component tarball has the same <name>-<version>-<host>/<component>/
+        layout as the bundle, so the extractor merges them the same way.
+        """
+        triple = self._check_floor(version)
+        stem = f"{{name}}-{version}-{triple}.tar.xz"
+        assets = tuple(
+            Asset(
+                url=f"{_DIST}/{stem.format(name=name)}",
+                filename=stem.format(name=name),
+                format="tar.xz",
+                # every component publishes its own digest beside the tarball
+                sha256_url=f"{_DIST}/{stem.format(name=name)}.sha256",
+            )
+            for name, _ in _tar_names(triple)
+        )
         return InstallPlan(
             version=version,
-            asset=Asset(
-                url=f"{_DIST}/{filename}",
-                filename=filename,
-                format="tar.xz",
-                sha256_url=f"{_DIST}/{filename}.sha256",
-            ),
-            # the bundle groups files per component; the extractor folds the
-            # component directory away so they merge at the root, exactly as
-            # rust's own install.sh lays them out
+            asset=assets[0],
+            assets=assets,
             components=_components(triple),
             strip_top=False,
         )

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import time
+from pathlib import Path
 
 import pytest
 
@@ -282,3 +283,117 @@ def test_migration_runs_only_once(tmp_path):
 
     assert not store.store_needs_migration(store_dir)
     assert store.migrate_layout(store_dir, {"python"}, global_store=global_dir) == []
+
+
+# -- where an install lands --------------------------------------------------
+def _project_at(root: Path) -> Path:
+    home = root / store.PROJECT_DIR
+    home.mkdir(parents=True, exist_ok=True)
+    (home / store.MARKER).write_text('{"schema": 1, "layout": 2}', encoding="utf-8")
+    (home / "runtime").mkdir(exist_ok=True)
+    return home
+
+
+def test_a_project_install_lands_in_the_nearest_existing_store(tmp_path, monkeypatch):
+    monkeypatch.delenv(store.HOME_ENV, raising=False)
+    monkeypatch.setattr(store.Path, "home", classmethod(lambda cls: tmp_path / "user"))
+    root = tmp_path / "proj"
+    (root / "src" / "deep").mkdir(parents=True)
+    home = _project_at(root)
+    monkeypatch.chdir(root / "src" / "deep")
+
+    # installing from a subdirectory must not start a second store there
+    assert store.project_target() == home
+    assert store.ensure_project()[0] == home
+
+
+def test_a_project_install_creates_a_store_in_the_working_directory(
+    tmp_path, monkeypatch
+):
+    monkeypatch.delenv(store.HOME_ENV, raising=False)
+    monkeypatch.setattr(store.Path, "home", classmethod(lambda cls: tmp_path / "user"))
+    work = tmp_path / "proj"
+    work.mkdir()
+    monkeypatch.chdir(work)
+
+    target, created = store.ensure_project()
+
+    assert target == work / store.PROJECT_DIR
+    assert created is True
+    assert (target / store.MARKER).is_file()
+    # the second call is a no-op on a store envxx made
+    assert store.ensure_project() == (target, False)
+
+
+def test_the_search_stops_at_a_repository_boundary(tmp_path, monkeypatch):
+    """One store must not serve every checkout below a directory of them."""
+    monkeypatch.delenv(store.HOME_ENV, raising=False)
+    monkeypatch.setattr(store.Path, "home", classmethod(lambda cls: tmp_path / "user"))
+    outer = tmp_path / "work"
+    _project_at(outer)
+    repo = outer / "api"
+    (repo / "src").mkdir(parents=True)
+    (repo / ".git").mkdir()
+    monkeypatch.chdir(repo / "src")
+
+    # the store above the repository is not this project's
+    assert store.project_store() is None
+    assert store.project_target() == repo / "src" / store.PROJECT_DIR
+
+
+def test_envxx_home_keeps_every_scope_global(tmp_path, monkeypatch):
+    monkeypatch.setenv(store.HOME_ENV, str(tmp_path / "pinned"))
+    work = tmp_path / "proj"
+    work.mkdir()
+    monkeypatch.chdir(work)
+
+    # an explicit store means "this process uses exactly this", so neither
+    # project discovery nor a project scope can move anything out of it
+    assert store.store_for("runtime", "project") == tmp_path / "pinned"
+    assert store.install_root("runtime", scoped=True) == tmp_path / "pinned"
+    assert not (work / store.PROJECT_DIR).exists()
+
+
+def test_envxx_home_hides_a_project_store(tmp_path, monkeypatch):
+    """A pinned process must not discover a checkout's runtime store."""
+    monkeypatch.setattr(store.Path, "home", classmethod(lambda cls: tmp_path / "user"))
+    root = tmp_path / "proj"
+    root.mkdir()
+    _project_at(root)
+    monkeypatch.chdir(root)
+    monkeypatch.delenv(store.HOME_ENV, raising=False)
+    assert store.project_store() is not None
+
+    monkeypatch.setenv(store.HOME_ENV, str(tmp_path / "pinned"))
+    assert store.project_store() is None
+
+
+def test_store_for_reads_an_explicit_scope(tmp_path, monkeypatch):
+    monkeypatch.delenv(store.HOME_ENV, raising=False)
+    monkeypatch.setattr(store.Path, "home", classmethod(lambda cls: tmp_path / "user"))
+    root = tmp_path / "proj"
+    root.mkdir()
+    home = _project_at(root)
+    monkeypatch.chdir(root)
+
+    assert store.store_for("runtime", "project") == home
+    assert store.store_for("runtime", "global") == tmp_path / "user" / store.PROJECT_DIR
+    # an application has no project form, whatever the scope argument says
+    assert store.store_for("app", "project") == tmp_path / "user" / store.PROJECT_DIR
+
+
+def test_versions_in_names_one_store_without_the_working_directory(
+    tmp_path, monkeypatch
+):
+    monkeypatch.delenv(store.HOME_ENV, raising=False)
+    monkeypatch.setattr(store.Path, "home", classmethod(lambda cls: tmp_path / "user"))
+    root = tmp_path / "proj"
+    root.mkdir()
+    home = _project_at(root)
+    (home / "runtime" / "python" / "3.11.18").mkdir(parents=True)
+    global_home = tmp_path / "user" / store.PROJECT_DIR
+    (global_home / "runtime" / "python" / "3.12.9").mkdir(parents=True)
+    monkeypatch.chdir(root)
+
+    assert store.versions_in(home, "python", "runtime") == ["3.11.18"]
+    assert store.versions_in(global_home, "python", "runtime") == ["3.12.9"]

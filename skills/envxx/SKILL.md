@@ -161,12 +161,14 @@ Windows 用改名法替换（旧文件挪成 `.old`，下次启动清扫），�
 
 **只有运行时能进项目级。** 优先级：`ENVXX_HOME` → 从 cwd 向上找到的项目级 `.envxx`（仅 runtime） → `~/.envxx`。
 
-项目级由 `envxx init` 创建，只有 `runtime/` 和一个 `.project` 标记文件，并自动写进 `.gitignore`。向上查找只认带标记的目录，家目录本身不算项目级。`ENVXX_HOME` 一旦设置，项目 store 完全不参与。
+**没有 `envxx init` 了。** `envxx <runtime> install` 默认就装进当前目录的 `./.envxx`，目录不存在时自动创建（含 `.project` 标记；已有 `.gitignore` 时追加 `.envxx/`，没有则只提示）。安装前先向上找已存在的 store，所以从子目录安装仍落在仓库根。查找在家目录和第一个含 `.git` 的目录停止。`-g` / `--global` 写到 `~/.envxx`，放在工具名前或后都认（`envxx -g python3.11 x.py`、`envxx python3.11 -g x.py`），但只在参数开头位置识别，之后的 `-g` 属于工具本身。
+
+run 的优先级：项目有就用项目，项目没有再用全局，都没有才装进项目。`-g` 跳过前两步。
 
 写命令时注意两点：
 
-- 在带 `.envxx` 的仓库里装 runtime，装进项目；装应用，永远进全局。
-- `envxx <tool> list` 对运行时只列项目里的（有项目 store 时），不会把全局的混进来。用户问"为什么看不到某版本"，先确认是不是装在全局了。
+- 装 runtime 默认进项目，要进全局加 `-g`；装应用永远进全局，`-g` 无作用。
+- `envxx <tool> list` 同时列两个 store，`store` 列标出来源；`list -g` 只看全局。用户问"为什么看不到某版本"，先看 `store` 列，或用 `-g` 确认。
 
 ## 扩展：加一个工具
 

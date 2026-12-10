@@ -193,11 +193,25 @@ def test_python_has_versions_the_latest_release_no_longer_builds(win, monkeypatc
 def test_python_variant_preference(win, monkeypatch):
     provider = _python_provider(win, monkeypatch)
     plan = provider.plan("3.11.18")
-    # install_only wins over install_only_stripped and freethreaded
-    assert plan.asset.filename.endswith("x86_64-pc-windows-msvc-install_only.tar.gz")
+    # the stripped build wins: same interpreter, about half the bytes
+    assert plan.asset.filename.endswith(
+        "x86_64-pc-windows-msvc-install_only_stripped.tar.gz"
+    )
     assert "-freethreaded-" not in plan.asset.filename
     assert plan.asset.format == "tar.gz"
     assert plan.asset.sha256 == "abc"
+
+
+def test_python_falls_back_to_the_unstripped_build(win, monkeypatch):
+    # older builds predate install_only_stripped; the plain archive still works
+    index = _ndjson(
+        _pbs_row("3.10.11", "20230507"),
+        _pbs_row("3.10.22", "20261009"),
+    )
+    plan = _python_provider(win, monkeypatch, index=index).plan("3.10.11")
+    assert plan.asset.filename.endswith(
+        "x86_64-pc-windows-msvc-install_only.tar.gz"
+    )
 
 
 def test_python_filename_decodes_the_build_separator(win, monkeypatch):
@@ -994,7 +1008,7 @@ def test_dufs_assets_are_downloaded_once(win, monkeypatch, tmp_path):
             ],
         }
 
-    def fake_download(url, dest, expected=None, show_progress=True, resume=True):
+    def fake_download(url, dest, expected=None, show_progress=True, resume=True, ref=None):
         import zipfile
 
         with zipfile.ZipFile(dest, "w") as zf:

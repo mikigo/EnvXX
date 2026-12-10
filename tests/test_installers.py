@@ -168,7 +168,7 @@ def test_wecom_rejects_linux(linux, monkeypatch):
 def test_installer_is_downloaded_and_not_unpacked(tmp_path, monkeypatch, win):
     monkeypatch.setenv(store.HOME_ENV, str(tmp_path / "home"))
 
-    def fake_download(url, dest, expected=None, show_progress=True, resume=True):
+    def fake_download(url, dest, expected=None, show_progress=True, resume=True, ref=None):
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(b"MZ fake installer")
         return dest
@@ -189,7 +189,7 @@ def test_installer_redownload_is_free(tmp_path, monkeypatch, win):
     monkeypatch.setenv(store.HOME_ENV, str(tmp_path / "home"))
     calls = {"n": 0}
 
-    def fake_download(url, dest, expected=None, show_progress=True, resume=True):
+    def fake_download(url, dest, expected=None, show_progress=True, resume=True, ref=None):
         calls["n"] += 1
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(b"MZ")
@@ -210,7 +210,7 @@ def test_a_part_file_does_not_count_as_downloaded(tmp_path, monkeypatch, win):
     monkeypatch.setenv(store.HOME_ENV, str(tmp_path / "home"))
     calls = {"n": 0}
 
-    def fake_download(url, dest, expected=None, show_progress=True, resume=True):
+    def fake_download(url, dest, expected=None, show_progress=True, resume=True, ref=None):
         calls["n"] += 1
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(b"complete")

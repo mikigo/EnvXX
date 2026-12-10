@@ -127,14 +127,17 @@ def _provider(spec: ToolSpec) -> Provider:
 # ---------------------------------------------------------------------------
 # version resolution
 # ---------------------------------------------------------------------------
-def _scoped(spec: ToolSpec) -> bool:
-    """Whether this tool's store operations address the project store.
+def _scope(spec: ToolSpec, global_: bool) -> str:
+    """Which store this command addresses: 'project' or 'global'.
 
-    True only for a runtime inside an initialised project. Applications stay
-    in the global store wherever they are run from, and a runtime outside a
-    project has no project store to address.
+    A runtime belongs to the project unless --global says otherwise; an
+    application only ever has a global form, so the flag is accepted and
+    irrelevant. ENVXX_HOME pins the process to one store, project stores
+    included, and wins over both.
     """
-    return spec.kind == "runtime" and store.project_store() is not None
+    if spec.kind != "runtime":
+        return "global"
+    return "global" if global_ else "project"
 
 
 def _installed_versions(provider: Provider) -> list[str]:
@@ -145,41 +148,65 @@ def _installed_versions(provider: Provider) -> list[str]:
     ever live in the global store, so there is one place to look.
     """
     spec = provider.spec
-    if spec.kind != "runtime" or store.project_store() is None:
+    project = store.project_store() if spec.kind == "runtime" else None
+    if project is None:
         return store.installed_versions(spec.name, kind=spec.kind)
 
-    # project versions win on a tie, so union with project first
+    # project versions win on a tie: a checkout that installed its own copy
+    # did so deliberately, and pip-installed packages live there
     seen: list[str] = []
-    for scoped in (True, False):
-        for version in store.installed_versions(
-            spec.name, kind=spec.kind, scoped=scoped
-        ):
+    for root in (project, store.global_home()):
+        for version in store.versions_in(root, spec.name, spec.kind):
             if version not in seen:
                 seen.append(version)
     return seen
 
 
-def _ensure_installed(provider: Provider, query: str | None) -> str:
-    """An installed match wins; otherwise resolve remotely and install it."""
-    installed = _installed_versions(provider)
-    if query is None:
-        if installed:
-            return max(installed, key=version_key)
-    else:
-        match = best_match(installed, query)
+def _ensure_installed(
+    provider: Provider, query: str | None, *, global_: bool = False
+) -> tuple[str, str]:
+    """(version, scope) to run; installs into that scope when nothing fits.
+
+    An installed match wins over downloading another copy: a global runtime
+    already on the machine serves a run from inside a project, and the caller
+    is told which one it got. Explicit installs never consult the other store;
+    a run does, because the user asked to execute something, not to place it.
+    """
+    spec = provider.spec
+    scope = _scope(spec, global_)
+
+    if scope == "project" and store.project_store() is not None:
+        local = store.versions_in(
+            store.project_store(), spec.name, spec.kind
+        )
+        match = (
+            best_match(local, query)
+            if query
+            else (max(local, key=version_key) if local else None)
+        )
         if match:
-            return match
+            return match, "project"
+
+    global_versions = store.installed_versions(spec.name, kind=spec.kind)
+    match = (
+        best_match(global_versions, query)
+        if query
+        else (max(global_versions, key=version_key) if global_versions else None)
+    )
+    if match:
+        return match, "global"
 
     version = provider.resolve(query)
-    kind = provider.spec.kind
-    scoped = kind == "runtime"
-    if not store.is_installed(provider.spec.name, version, kind=kind, scoped=scoped):
-        installer.install(provider, version)
-    return version
+    installer.install(provider, version, scope=scope)
+    return version, scope
 
 
 def _split_entrypoint(
-    provider: Provider, version: str, args: list[str]
+    provider: Provider,
+    version: str,
+    args: list[str],
+    *,
+    scope: str | None = None,
 ) -> tuple[str | None, list[str]]:
     """'envxx node22 npm run dev' -> ('npm', ['run', 'dev']).
 
@@ -198,7 +225,7 @@ def _split_entrypoint(
     declared = {entry.name for entry in spec.entrypoints} - {spec.default_entrypoint}
     if head in declared:
         return head, args[1:]
-    if spec.script_dirs and provider.script_path(version, head) is not None:
+    if spec.script_dirs and provider.script_path(version, head, scope=scope) is not None:
         return head, args[1:]
     return None, args
 
@@ -213,7 +240,7 @@ def _split_target(target: str) -> tuple[str, str | None, str | None]:
     return name, query or None, (entry or None) if sep else None
 
 
-def _dispatch_run(token: str, rest: list[str]) -> int:
+def _dispatch_run(token: str, rest: list[str], *, global_: bool = False) -> int:
     """Handle 'python3.11 ...', 'node22 ...', bare app names and 'envxx run'."""
     if token == "run":
         if not rest:
@@ -226,23 +253,23 @@ def _dispatch_run(token: str, rest: list[str]) -> int:
         if spec is None:
             raise UsageError(f"unknown tool: {name}")
         provider = _provider(spec)
-        version = _ensure_installed(provider, query)
-        return runner.run(provider, version, args, entrypoint=entry)
+        version, scope = _ensure_installed(provider, query, global_=global_)
+        return runner.run(provider, version, args, entrypoint=entry, scope=scope)
 
     matched = _match_selector(token)
     if matched:
         spec, query = matched
         provider = _provider(spec)
-        version = _ensure_installed(provider, query)
-        entry, args = _split_entrypoint(provider, version, rest)
-        return runner.run(provider, version, args, entrypoint=entry)
+        version, scope = _ensure_installed(provider, query, global_=global_)
+        entry, args = _split_entrypoint(provider, version, rest, scope=scope)
+        return runner.run(provider, version, args, entrypoint=entry, scope=scope)
 
     spec = _find_spec(token)
     if spec is not None:
         provider = _provider(spec)
-        version = _ensure_installed(provider, None)
-        entry, args = _split_entrypoint(provider, version, rest)
-        return runner.run(provider, version, args, entrypoint=entry)
+        version, scope = _ensure_installed(provider, None, global_=global_)
+        entry, args = _split_entrypoint(provider, version, rest, scope=scope)
+        return runner.run(provider, version, args, entrypoint=entry, scope=scope)
 
     raise UsageError(f"unknown command: {token}")
 
@@ -342,6 +369,12 @@ MANAGE_COMMANDS = (
 # carries no meaning and is simply dropped.
 VERSIONED_COMMANDS = ("install", "uninstall", "where", "rm", "set-path")
 
+# Of those, the ones that accept --global/-g. 'set-path' is deliberately
+# absent: a shim must point at a global install, so there is no project form
+# to choose. The flag is forwarded to Typer because these commands are parsed
+# there, not by the manual dispatch that handles a bare run.
+GLOBAL_COMMANDS = ("list", "install", "uninstall", "rm", "where")
+
 
 def _add_tool_commands(group: typer.Typer, spec: ToolSpec) -> None:
     @group.command("search")
@@ -389,30 +422,52 @@ def _add_tool_commands(group: typer.Typer, spec: ToolSpec) -> None:
             err.print(f"[yellow]no {spec.name} versions for this platform[/yellow]")
 
     @group.command("list")
-    def list_cmd() -> None:
+    def list_cmd(
+        global_: bool = typer.Option(
+            False, "--global", "-g", help="show only the global store"
+        ),
+    ) -> None:
         """Versions already downloaded."""
         if spec.installer:
             _list_installers(spec)
             return
-        # a runtime's list shows the project store when there is one: that is
-        # the set a run from this directory actually uses, and mixing in the
-        # global installs would hide which of them belong to the project
-        scoped = spec.kind == "runtime" and store.project_store() is not None
-        versions = store.installed_versions(
-            spec.name, kind=spec.kind, scoped=scoped
-        )
-        if not versions:
+        # a runtime can sit in both stores, and which one runs depends on the
+        # directory: show both and name the origin, or a project copy would be
+        # invisible from the project root and the global one from anywhere
+        rows: list[tuple[str, Path]] = []
+        project = store.project_store() if spec.kind == "runtime" and not global_ else None
+        if project is not None:
+            for version in store.versions_in(project, spec.name, spec.kind):
+                rows.append(
+                    (version, project / spec.kind / spec.name / version)
+                )
+        for version in store.installed_versions(spec.name, kind=spec.kind):
+            rows.append(
+                (
+                    version,
+                    store.global_home() / spec.kind / spec.name / version,
+                )
+            )
+        if not rows:
             err.print(f"[dim]no {spec.name} versions installed[/dim]")
             return
         table = Table(title=f"{spec.name} installed", header_style="bold")
         table.add_column("version")
+        table.add_column("store")
         table.add_column("path")
         table.add_column("size", justify="right")
-        for version in sorted(versions, key=version_key, reverse=True):
-            path = store.version_dir(
-                spec.name, version, kind=spec.kind, scoped=scoped
+        for version, path in sorted(
+            rows, key=lambda row: version_key(row[0]), reverse=True
+        ):
+            located = store.project_store()
+            origin = (
+                "project"
+                if located is not None and path.is_relative_to(located)
+                else "global"
             )
-            table.add_row(version, _display_path(path), _fmt_size(_dir_size(path)))
+            table.add_row(
+                version, origin, _display_path(path), _fmt_size(_dir_size(path))
+            )
         out.print(table)
 
     @group.command("install")
@@ -422,18 +477,31 @@ def _add_tool_commands(group: typer.Typer, spec: ToolSpec) -> None:
             help="e.g. 3.11, 3.11.9, 22" + (", defaults to latest" if spec.kind == "app" else ""),
         ),
         force: bool = typer.Option(False, "--force", help="reinstall if present"),
+        global_: bool = typer.Option(
+            False,
+            "--global",
+            "-g",
+            help=(
+                "install into the global store"
+                if spec.kind == "runtime"
+                else "ignored: this tool is always global"
+            ),
+        ),
     ) -> None:
-        """Download and install a version."""
+        """Download and install a version.
+
+        A runtime installs into this directory's project store, creating
+        .envxx when there is none; --global puts it in ~/.envxx instead. An
+        application has no project form, so it always goes to ~/.envxx.
+        """
         provider = _provider(spec)
         resolved = provider.resolve(version)
-        scoped = _scoped(spec)
-        if force and store.is_installed(
-            spec.name, resolved, kind=spec.kind, scoped=scoped
-        ):
-            store.remove_version(
-                spec.name, resolved, kind=spec.kind, scoped=scoped
+        scope = _scope(spec, global_)
+        if force and store.is_installed_at(spec.name, resolved, spec.kind, scope):
+            store.remove_path(
+                store.version_dir(spec.name, resolved, kind=spec.kind, scope=scope)
             )
-        installer.install(provider, resolved)
+        installer.install(provider, resolved, scope=scope)
 
     # apps get an 'rm' shorthand below; listing both with the same description
     # is just noise, so keep 'uninstall' working but out of the help
@@ -441,20 +509,29 @@ def _add_tool_commands(group: typer.Typer, spec: ToolSpec) -> None:
     def uninstall_cmd(
         version: str | None = typer.Argument(None, help="version to remove"),
         yes: bool = typer.Option(False, "--yes", "-y", help="skip confirmation"),
+        global_: bool = typer.Option(
+            False, "--global", "-g", help="remove from the global store"
+        ),
     ) -> None:
         """Remove an installed version."""
-        scoped = _scoped(spec)
-        versions = store.installed_versions(
-            spec.name, kind=spec.kind, scoped=scoped
-        )
+        scope = _scope(spec, global_)
+        root = store.store_for(spec.kind, scope)
+        versions = store.versions_in(root, spec.name, spec.kind)
         if not versions:
-            raise UsageError(f"no {spec.name} versions installed")
+            hint = (
+                "; it may be installed globally, retry with -g"
+                if scope == "project"
+                else ""
+            )
+            raise UsageError(f"no {spec.name} versions installed{hint}")
         target = best_match(versions, version) if version else max(versions, key=version_key)
         if not target:
             raise UsageError(f"{spec.name} {version} is not installed")
         if not yes and not typer.confirm(f"remove {spec.name} {target}?", default=False):
             raise typer.Abort()
-        store.remove_version(spec.name, target, kind=spec.kind, scoped=scoped)
+        store.remove_path(
+            store.version_dir(spec.name, target, kind=spec.kind, scope=scope)
+        )
         out.print(f"removed {spec.name} {target}")
 
     if spec.kind == "app":
@@ -466,14 +543,14 @@ def _add_tool_commands(group: typer.Typer, spec: ToolSpec) -> None:
             """Install the newest version and point the default at it."""
             provider = _provider(spec)
             latest = provider.default_version()
-            scoped = _scoped(spec)
+            # only applications get 'update', and an application is always global
             installed = store.installed_versions(
-                spec.name, kind=spec.kind, scoped=scoped
+                spec.name, kind=spec.kind, scoped=False
             )
             if latest in installed:
                 out.print(f"{spec.name} {latest} is already the latest")
             else:
-                installer.install(provider, latest)
+                installer.install(provider, latest, scope="global")
             older = sorted(
                 (v for v in installed if v != latest), key=version_key, reverse=True
             )
@@ -485,13 +562,20 @@ def _add_tool_commands(group: typer.Typer, spec: ToolSpec) -> None:
                 )
 
     @group.command("where")
-    def where_cmd(version: str | None = typer.Argument(None)) -> None:
+    def where_cmd(
+        version: str | None = typer.Argument(None),
+        global_: bool = typer.Option(
+            False, "--global", "-g", help="resolve against the global store"
+        ),
+    ) -> None:
         """Print the absolute path of an installed launcher."""
         provider = _provider(spec)
         if spec.installer:
             typer.echo(_installer_path_of(provider, version))
             return
-        installed = _installed_versions(provider)
+        scope = _scope(spec, global_)
+        root = store.store_for(spec.kind, scope)
+        installed = store.versions_in(root, spec.name, spec.kind)
         resolved = best_match(installed, version) if version else (
             max(installed, key=version_key) if installed else None
         )
@@ -499,7 +583,7 @@ def _add_tool_commands(group: typer.Typer, spec: ToolSpec) -> None:
             raise UsageError(f"{spec.name} {version or ''} is not installed".strip())
         # a path is meant to be copied into an editor or a script, so no rich
         # wrapping: at 80 columns it would break the path across two lines
-        typer.echo(runner.which(provider, resolved))
+        typer.echo(runner.which(provider, resolved, scope=scope))
 
     # an installer has no binary to point a shim at, so the command would
     # only ever fail; hiding it keeps the help honest
@@ -519,15 +603,17 @@ def _add_tool_commands(group: typer.Typer, spec: ToolSpec) -> None:
 
         # A shim is a PATH entry, and PATH is machine-wide. A runtime that
         # only exists inside this project would produce a command that breaks
-        # the moment the checkout is removed, so it is refused rather than
-        # silently written against the wrong store.
-        if spec.kind == "runtime" and store.project_store() is not None:
-            raise UsageError(
-                f"{spec.name} is project-scoped here; a PATH shim must point at "
-                f"a global install.\n"
-                f"run this from outside the project, or install globally with "
-                f"'envxx {spec.name} install' after setting ENVXX_HOME"
+        # the moment the checkout is removed, so a project copy is never
+        # pointed at: the user has to install it globally first.
+        if spec.kind == "runtime":
+            globally_installed = store.installed_versions(
+                spec.name, kind=spec.kind
             )
+            if not globally_installed:
+                raise UsageError(
+                    f"{spec.name} has no global install; a PATH shim must point "
+                    f"at one.\nrun 'envxx {spec.name} install -g' first"
+                )
 
         if remove:
             target = version
@@ -615,46 +701,14 @@ for _spec in tool_specs():
 
 
 # ---------------------------------------------------------------------------
-# project store
+# store migration
 # ---------------------------------------------------------------------------
-def _ignore_line() -> str:
-    return store.PROJECT_DIR + "/"
-
-
-def _ensure_ignored(root: Path) -> str | None:
-    """Add the project store to root's .gitignore. Returns a message or None.
-
-    A project store holds executables under tools/, so a stray `git add .`
-    would commit binaries that anyone else running envxx in that checkout
-    would then execute. Writing the ignore line is the one place envxx can
-    prevent that without refusing to work.
-    """
-    path = root / ".gitignore"
-    line = _ignore_line()
-    if path.is_file():
-        text = path.read_text(encoding="utf-8", errors="replace")
-    else:
-        text = ""
-
-    present = {
-        entry.strip().rstrip("/")
-        for entry in text.splitlines()
-        if entry.strip() and not entry.strip().startswith("#")
-    }
-    if store.PROJECT_DIR in present:
-        return None
-
-    prefix = "" if not text or text.endswith("\n") else "\n"
-    path.write_text(f"{text}{prefix}{line}\n", encoding="utf-8")
-    return f"added {line} to {path.name}"
-
-
 def _migrate_store(path: Path) -> list[tuple[str, str]]:
     """Move a pre-layout-2 store into runtime/ and app/ once.
 
-    Called from init and from startup, so an existing store is converted the
-    first time it is used rather than sitting invisible under the old
-    'tools/' directory that nothing reads any more.
+    Called from startup, so an existing store is converted the first time it
+    is used rather than sitting invisible under the old 'tools/' directory
+    that nothing reads any more.
     """
     if not store.store_needs_migration(path):
         return []
@@ -676,41 +730,6 @@ def _migrate_any_store() -> None:
             continue
         seen.add(candidate)
         _migrate_store(candidate)
-
-
-@app.command("init")
-def init_cmd(
-    directory: Path | None = typer.Argument(
-        None, help="where to create .envxx (default: current directory)"
-    ),
-) -> None:
-    """Create a project-local .envxx, used in preference to the global one."""
-    root = (directory or Path.cwd()).resolve()
-    if not root.is_dir():
-        raise UsageError(f"not a directory: {root}")
-
-    try:
-        path, created = store.init_project(root)
-    except (ValueError, OSError) as exc:
-        raise UsageError(str(exc)) from None
-
-    if not created:
-        out.print(f"{path} already initialised")
-    else:
-        out.print(f"initialised {path}")
-        note = _ensure_ignored(root)
-        if note:
-            out.print(f"[dim]{note}[/dim]")
-
-    moved = _migrate_store(path)
-    if moved:
-        for tool, kind in moved:
-            out.print(f"[dim]moved {tool} to {kind}/[/dim]")
-
-    out.print(
-        "[dim]runtimes installed from here stay in this directory; "
-        "applications always go to the global store[/dim]"
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -1093,7 +1112,23 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if argv:
+            # 'envxx -g node22 x.js' and 'envxx node22 -g x.js' both mean "use
+            # the global copy". Only the first argument position is checked:
+            # past it, '-g' belongs to the tool (node -g, python -g are real
+            # flags), and rewriting arguments the user meant to pass through
+            # would break those.
+            global_ = False
+            if argv[0] in ("-g", "--global"):
+                global_ = True
+                argv = argv[1:]
+            if not argv:
+                raise UsageError("usage: envxx [-g] <tool>[@version] [args...]")
+
             token, rest = argv[0], argv[1:]
+            if rest and rest[0] in ("-g", "--global"):
+                global_ = True
+                rest = rest[1:]
+                argv = [token, *rest]
             spec = _find_spec(token)
             # 'node -v' passes a flag, so it means "execute", not "manage";
             # bare 'node', 'node list' and 'node --help' belong to envxx.
@@ -1129,7 +1164,17 @@ def main(argv: list[str] | None = None) -> int:
                 or bare_app_run
             )
             if should_run:
-                return _dispatch_run(token, rest)
+                return _dispatch_run(token, rest, global_=global_)
+            # A manage command is parsed by Typer, not here, so the flag has
+            # to be put back into argv: '-g node list' must reach
+            # 'node list -g' instead of being silently dropped.
+            if (
+                global_
+                and spec is not None
+                and rest
+                and rest[0] in GLOBAL_COMMANDS
+            ):
+                argv = [argv[0], argv[1], "-g", *argv[2:]]
         app(args=argv, standalone_mode=False)
         _print_update_notice(argv)
         return 0

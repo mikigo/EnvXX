@@ -41,14 +41,31 @@ def _is_project_store(path: Path) -> bool:
     return (path / MARKER).is_file()
 
 
+def _is_repo_root(path: Path) -> bool:
+    """A directory that starts a repository, so the search must stop here.
+
+    Without this, a directory full of checkouts becomes one shared project
+    store for every repository below it: '~/work/.envxx' would serve
+    '~/work/api/' and '~/work/web/' alike, which is neither project nor global.
+    '.git' is a file in a worktree or a submodule, hence exists() not is_dir().
+    """
+    return (path / ".git").exists()
+
+
 def project_store(start: Path | None = None) -> Path | None:
     """The nearest initialised .envxx at or above start, if any.
 
-    Walking upwards means 'envxx node22' behaves the same in the project root
-    and in a subdirectory. The home directory is excluded on purpose: its
-    .envxx *is* the global store, and treating it as project-level would make
-    the same directory report two different origins.
+    Walking upwards means a command behaves the same in the project root and in
+    a subdirectory. Two boundaries stop the walk: the home directory, whose
+    .envxx *is* the global store, and the first repository root, so unrelated
+    checkouts never share a store.
+
+    ENVXX_HOME pins the process to one store, so project discovery is off:
+    kind_dir(), store_for() and install_root() already read it that way, and a
+    pinned run must never pick a version out of a checkout it is not using.
     """
+    if os.environ.get(HOME_ENV):
+        return None
     current = (start or Path.cwd()).resolve()
     stop = Path.home().resolve()
     for candidate in (current, *current.parents):
@@ -57,16 +74,63 @@ def project_store(start: Path | None = None) -> Path | None:
         store = candidate / PROJECT_DIR
         if store.is_dir() and _is_project_store(store):
             return store
+        if _is_repo_root(candidate):
+            return None
     return None
 
 
+def project_target(start: Path | None = None) -> Path:
+    """Where a project install belongs, whether or not the store exists yet.
+
+    An already initialised store higher up wins, so installing from a
+    subdirectory lands in the project it belongs to instead of starting a
+    second store there. With no store anywhere, the working directory is the
+    project root: that is what 'running envxx in this directory' means.
+    """
+    found = project_store(start)
+    if found is not None:
+        return found
+    return (start or Path.cwd()).resolve() / PROJECT_DIR
+
+
+def create_store(store_path: Path) -> bool:
+    """Create a project store at exactly this path. True when newly created.
+
+    Idempotent for a store envxx made, and refuses to absorb a '.envxx' that
+    someone else's directory happens to be named: filling a foreign directory
+    with tool binaries is not something the user asked for.
+    """
+    if store_path.is_file():
+        raise ValueError(f"{store_path} is a file, not a directory")
+    if store_path.is_dir():
+        if _is_project_store(store_path):
+            return False
+        raise ValueError(
+            f"{store_path} already exists but was not created by envxx "
+            f"(no {MARKER}); move it aside or remove it first"
+        )
+
+    store_path.mkdir(parents=True)
+    # only runtimes are project-scoped; downloads/ and cache/ stay in the
+    # global store so two checkouts do not fetch the same archive twice
+    (store_path / "runtime").mkdir()
+    _write_marker(store_path)
+    return True
+
+
+def ensure_project(start: Path | None = None) -> tuple[Path, bool]:
+    """(project store for an install here, created just now)."""
+    target = project_target(start)
+    return target, create_store(target)
+
+
 def home() -> Path:
-    """Root of the envxx store for a project-scoped tool.
+    """Root of the envxx store a runtime command would address by default.
 
     ENVXX_HOME wins because it is set deliberately per invocation; a project
-    store is discovered from the working directory and is a convenience, not
-    a request. CI that pins ENVXX_HOME therefore keeps working inside a
-    checkout that happens to carry a .envxx.
+    store is discovered from the working directory. Callers that mean "the
+    machine-wide store" must say global_home() instead: an application, a
+    shim or an environment backup never follows a project.
     """
     if os.environ.get(HOME_ENV):
         return global_home()
@@ -111,48 +175,31 @@ def display_path(path: Path) -> str:
 def init_project(root: Path | None = None) -> tuple[Path, bool]:
     """Create a project store under root (default: cwd).
 
-    Returns (store_path, created). Idempotent: an initialised store is
-    reported untouched. A '.envxx' that envxx did not make is refused rather
-    than absorbed, since filling someone else's directory with tool binaries
-    is not something the user asked for.
+    Kept for the store API and its tests; the CLI no longer exposes an 'init'
+    command, because installing a runtime now creates the store it needs.
     """
-    base = (root or Path.cwd()).resolve()
-    store = base / PROJECT_DIR
-
-    if store.is_file():
-        raise ValueError(f"{store} is a file, not a directory")
-    if store.is_dir():
-        if _is_project_store(store):
-            return store, False
-        raise ValueError(
-            f"{store} already exists but was not created by envxx "
-            f"(no {MARKER}); move it aside or remove it first"
-        )
-
-    store.mkdir(parents=True)
-    # only runtimes are project-scoped; downloads/ and cache/ stay in the
-    # global store so two checkouts do not fetch the same archive twice
-    (store / "runtime").mkdir()
-    _write_marker(store)
-    return store, True
+    path = (root or Path.cwd()).resolve() / PROJECT_DIR
+    return path, create_store(path)
 
 
 def kind_dir(kind: str, scoped: bool = False) -> Path:
     """Where tools of one kind live: '<home>/runtime' or '<home>/app'.
 
-    'scoped' means the caller is willing to use a project store, which only
-    runtimes get: a project pins the interpreter it needs, but an application
-    like a text editor is a machine-wide thing with no reason to be
-    duplicated per checkout.
+    'scoped' means "the project store", and it is an instruction now rather
+    than a guess: the caller decided, either because the user asked for a
+    global install or because the tool is project-scoped by rule. A runtime
+    with scoped=False is the global one.
 
     ENVXX_HOME turns project discovery off entirely. It means "this process
     uses exactly this store", which is what a test sandbox or a CI job needs;
     honouring a project store while an explicit override is set would make
     the override a suggestion rather than an instruction.
     """
+    if kind not in ("runtime", "app"):
+        raise ValueError(f"unknown kind: {kind}")
     if os.environ.get(HOME_ENV):
         return global_home() / kind
-    root = project_store() if scoped else global_home()
+    root = project_store() if scoped else None
     if root is None:
         root = global_home()
     return root / kind
@@ -300,9 +347,21 @@ def tool_dir(tool: str, kind: str = "app", scoped: bool = False) -> Path:
 
 
 def version_dir(
-    tool: str, version: str, kind: str = "app", scoped: bool = False
+    tool: str,
+    version: str,
+    kind: str = "app",
+    scoped: bool = False,
+    *,
+    scope: str | None = None,
 ) -> Path:
-    return tool_dir(tool, kind=kind, scoped=scoped) / version
+    """A version directory, addressed by the cwd or by an explicit scope.
+
+    'scoped' is the old boolean form; 'scope' replaces it and also expresses
+    "global even though a project store exists", which a bare boolean cannot.
+    """
+    if scope is None:
+        return kind_dir(kind, scoped=scoped) / tool / version
+    return store_for(kind, scope) / kind / tool / version
 
 
 def assets_dir(tool: str, kind: str = "app", scoped: bool = False) -> Path:
@@ -337,54 +396,122 @@ def is_installed(
     return version_dir(tool, version, kind=kind, scoped=scoped).is_dir()
 
 
+def is_installed_at(tool: str, version: str, kind: str, scope: str | None) -> bool:
+    """Whether this exact version exists in the store the scope names."""
+    return version_dir(tool, version, kind=kind, scope=scope).is_dir()
+
+
 def ensure_dirs(scoped: bool = False) -> None:
     """Create the directories an install needs.
 
     downloads/ and cache/ belong to the machine, so they are made once in
     the global store even when the install itself is project-scoped.
     """
-    root = project_store() if scoped else None
     paths = [cache_dir(), downloads_dir(), locks_dir()]
-    if root is not None:
-        paths.append(root / "runtime")
-    else:
-        paths.append(global_home() / "app")
+    if scoped:
+        root = project_store()
+        if root is not None:
+            paths.append(root / "runtime")
+    paths.append(global_home() / "app")
     for path in paths:
         path.mkdir(parents=True, exist_ok=True)
 
 
-def remove_version(
-    tool: str, version: str, kind: str = "app", scoped: bool = False
-) -> None:
-    """Delete a version directory, making read-only files writable first.
+def versions_in(root: Path, tool: str, kind: str) -> list[str]:
+    """Version directories under one explicit store root, newest-agnostic.
+
+    'list' shows both the project and the global store, and it has to name
+    each row's origin. Addressing both through the cwd-based helpers would
+    only find whichever one the current directory happens to resolve to.
+    """
+    folder = root / kind / tool
+    if not folder.is_dir():
+        return []
+    return sorted(
+        entry.name
+        for entry in folder.iterdir()
+        if entry.is_dir() and not entry.name.startswith(".")
+    )
+
+
+def install_root(kind: str, scoped: bool) -> Path:
+    """The store root an install writes into, project one created on demand.
+
+    Install is the command that creates a project store now that 'init' is
+    gone, so it cannot use kind_dir(): that resolves an existing store and
+    silently falls back to the global one. This returns the path the caller
+    asked for, and the caller creates it.
+    """
+    if not scoped or os.environ.get(HOME_ENV):
+        return global_home()
+    return project_target()
+
+
+def store_for(kind: str, scope: str | None = None) -> Path:
+    """Store root for an operation, from an explicit scope or the cwd.
+
+    None means "whatever this directory resolves to": a runtime prefers a
+    project store, an application is always global. An explicit 'project' or
+    'global' bypasses the cwd, which is what a caller that already picked a
+    version in one store needs so the lookup searches that same store.
+    """
+    if os.environ.get(HOME_ENV):
+        return global_home()
+    if scope == "global" or kind != "runtime":
+        return global_home()
+    if scope == "project":
+        # the project store, creating it is the install path's job, not this
+        return project_store() or project_target()
+    return project_store() or global_home()
+
+
+def remove_path(path: Path) -> None:
+    """Delete a directory, making read-only files writable first.
 
     rmtree with ignore_errors would leave the directory behind on Windows
     whenever something in it is read-only (extracted archives keep their
     mode bits), and the caller would then see a directory that exists but
     is incomplete. Clear the flag instead and let a real failure surface.
     """
-    root = version_dir(tool, version, kind=kind, scoped=scoped)
-    if not root.is_dir():
-        return
 
-    def _force_writable(function: object, path: str, _exc: object) -> None:
+    def _force_writable(function: object, target: str, _exc: object) -> None:
         # the retry gets one chance after the read-only bit is cleared
-        os.chmod(path, stat.S_IWRITE)
-        function(path)  # type: ignore[operator]
+        os.chmod(target, stat.S_IWRITE)
+        function(target)  # type: ignore[operator]
 
     if os.name == "nt":
         # onerror is deprecated in 3.12 but onexc does not exist before it,
         # and this project still supports 3.10
-        shutil.rmtree(root, onerror=_force_writable)
+        shutil.rmtree(path, onerror=_force_writable)
     else:
-        shutil.rmtree(root)
+        shutil.rmtree(path)
+
+
+def remove_version(
+    tool: str, version: str, kind: str = "app", scoped: bool = False
+) -> None:
+    """Delete a version directory addressed through the cwd-based store."""
+    root = version_dir(tool, version, kind=kind, scoped=scoped)
+    if not root.is_dir():
+        return
+    remove_path(root)
+
+
+def temp_beside(target: Path) -> Path:
+    """Hidden staging directory next to a version dir, so rename stays on one volume.
+
+    Taken as the target path rather than a tool/kind/scope triple: an install
+    may address a project store that did not exist when the process started,
+    and staging has to land on the same volume as its final home.
+    """
+    path = target.parent / f".tmp-{uuid.uuid4().hex}"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
 
 
 def temp_dir(tool: str, kind: str = "app", scoped: bool = False) -> Path:
     """Hidden staging directory next to version dirs, so rename stays on one volume."""
-    path = tool_dir(tool, kind=kind, scoped=scoped) / f".tmp-{uuid.uuid4().hex}"
-    path.mkdir(parents=True, exist_ok=True)
-    return path
+    return temp_beside(tool_dir(tool, kind=kind, scoped=scoped))
 
 
 def activate(staging: Path, target: Path, attempts: int = 5) -> None:

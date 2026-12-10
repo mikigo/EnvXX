@@ -226,14 +226,17 @@ envxx set-env --list           # 看 envxx 设过哪些
 
 ### 项目级运行时
 
+运行时默认装到当前目录：在仓库里跑一次 `envxx python3.11 install`，`./.envxx/` 就出现了，不用先初始化。
+
 ```bash
 cd my-project
-envxx init
+envxx python3.11 install        # -> ./.envxx/runtime/python/3.11.18
+envxx python3.11 script.py      # 用的就是这一份
 ```
 
-在当前目录建 `.envxx/runtime/`，并把 `.envxx/` 追加进 `.gitignore`。从这个目录及其子目录运行 `envxx python3.11`，用的都是项目内那一份。
+安装时先向上找：父目录已经有 `.envxx` 就直接用它，所以从 `src/deep/` 里安装仍然落在仓库根上，不会在每个子目录各长一个 store。查找在两个地方停：家目录（它本身就是全局 store）和第一个含 `.git` 的目录（一个放满仓库的目录不该被下面所有仓库共用）。
 
-只有运行时能项目级。应用是机器级的——没有理由每个仓库带一份自己的文本编辑器。
+只有运行时能项目级。应用是机器级的——没有理由每个仓库带一份自己的文本编辑器，所以 `envxx claude install` 永远装进 `~/.envxx`。
 
 ```
 my-project/.envxx/
@@ -241,13 +244,32 @@ my-project/.envxx/
 └── .project
 ```
 
-`downloads/` 和 `cache/` 也不进项目目录：同一个 20 MB 的 CPython 包不该每个仓库下一遍。
+`downloads/` 和 `cache/` 不进项目目录：同一个 20 MB 的 CPython 包不该每个仓库下一遍。
 
-查找顺序：`ENVXX_HOME` → 向上找到的 `.envxx`（仅运行时）→ `~/.envxx`。`ENVXX_HOME` 排最前是因为它每次调用都显式指定；CI 里设了它就不会被仓库里的 `.envxx` 带偏。
+查找顺序：`ENVXX_HOME` → 向上找到的 `.envxx`（仅运行时）→ `~/.envxx`。`ENVXX_HOME` 排最前是因为它每次调用都显式指定；CI 里设了它就不会被仓库里的 `.envxx` 带偏，也不会新建项目 store。
 
-只有带 `.project` 标记的目录才算项目 store，一个碰巧叫 `.envxx` 的目录会被忽略。`envxx init` 发现目录不是它建的会报错退出，不会覆盖。
+只有带 `.project` 标记的目录才算项目 store，一个碰巧叫 `.envxx` 的目录会被忽略：安装会报错退出，不会往别人的目录里塞东西。
 
-`runtime/` 里放的是可执行文件。`init` 写 `.gitignore` 是为了防止误提交，但挡不住刻意提交二进制的仓库——在 clone 下来的项目里跑 `envxx` 之前，先看一眼 `.envxx/` 里有什么。
+建 store 时如果当前目录已有 `.gitignore`，会追加一行 `.envxx/`；没有则不新建文件，只提示一句。
+
+### 全局装
+
+`-g` / `--global` 是全局的意思，写在工具名前或后都认：
+
+```bash
+envxx python3.11 install -g      # 装进 ~/.envxx
+envxx -g python3.11 script.py    # 用全局那份跑，不管项目里装了什么
+```
+
+`-g` 只在参数开头的位置识别。再往后它就属于工具本身了（`node -g` 是 node 的 flag），EnvXX 不改写要透传的参数。
+
+run 的优先级是：项目里有就用项目（那是显式安装的意图，`pip install` 的包都在里面），项目没有再用全局，两边都没有才装进项目。想强制用全局的 `envxx python3.11 -g` 会跳过前两步。
+
+`list` 会同时列出两个 store，用 `store` 一列标出来源；`list -g` 只看全局。
+
+### 删除 `init`
+
+`envxx init` 没有了。老的 store 带着 `.project` 标记，新逻辑会直接把它当成已存在的项目 store，不需要迁移。
 
 老版本用平铺的 `tools/` 目录，第一次运行新版本时自动迁移：运行时进 `runtime/`，应用进 `app/`。
 
@@ -258,7 +280,7 @@ my-project/.envxx/
 ├── runtime/      python、node、go、jdk、rust
 ├── app/          claude、dufs、git、vscode……
 ├── downloads/    下载缓存，支持断点续传，跨项目共用
-├── cache/        远端版本列表，缓存一天
+├── cache/        远端版本列表，缓存、过期后条件请求验证
 └── .locks/       并发安装时的锁
 ```
 
@@ -268,7 +290,9 @@ my-project/.envxx/
 
 ### Python
 
-版本目录来自 Astral 的官方索引（`releases.astral.sh`，uv 用的也是这个源）。一次请求返回全部 500 多个构建，从 3.8 到 3.16——GitHub release API 只列还在维护的版本线，3.8/3.9/3.10 在那里查不到。索引 20 MB，缓存一天。每个构建都带 sha256，下载时校验。
+版本目录来自 Astral 的官方索引（`releases.astral.sh`，uv 用的也是这个源）。一次请求返回全部 500 多个构建，从 3.8 到 3.16——GitHub release API 只列还在维护的版本线，3.8/3.9/3.10 在那里查不到。索引 20 MB，缓存一周，过期后先发条件请求，没变就不重下。每个构建都带 sha256，下载时校验。
+
+同一个版本有几种构建变体时优先 `install_only_stripped`：和 `install_only` 是同一个解释器，只是少了调试符号，Windows 上 3.11 是 25 MB 对 49 MB。旧构建没有 stripped 版本时自动退回 `install_only`。
 
 ### JDK
 
@@ -276,7 +300,7 @@ my-project/.envxx/
 
 ### Rust
 
-和 rustup 不同，这里装的是官方**独立安装包**（standalone），不是 rustup 管理的工具链：从 `static.rust-lang.org/dist` 下 `rust-<版本>-<host>.tar.xz`，只保留 `rustc`、`cargo`、`rust-std`、`rustfmt`、`clippy` 和（Windows GNU 上的）`rust-mingw` 这几个组件，按 rust 自己的 installer 那样合并到版本目录根下。`rust-docs`（约 600 MB）、LLVM 工具和 rust-analyzer 都不装，装完约 840 MB，删掉目录即卸载。
+和 rustup 不同，这里装的是官方**独立安装包**（standalone），不是 rustup 管理的工具链：从 `static.rust-lang.org/dist` 按组件下载 `rustc-<版本>-<host>.tar.xz`、`cargo`、`rust-std`、`rustfmt`、`clippy` 和（Windows GNU 上的）`rust-mingw` 六个包，按 rust 自己的 installer 那样合并到版本目录根下。这六个包合计约 151 MB，而把整包 `rust-<版本>-<host>.tar.xz` 下下来再挑组件是约 290 MB——省下的 140 MB 基本是 `rust-docs`（约 600 MB 解包后）、LLVM 工具和 rust-analyzer 的压缩体积，这些都不装。装完约 845 MB，删掉目录即卸载。
 
 Windows x64 用的是 **GNU** 目标（`x86_64-pc-windows-gnu`），它自带 mingw 链接器，装完就能 `rustc`/`cargo build`，不需要机器上先有 Visual Studio。Windows arm64 没有 GNU 构建，只能用 MSVC，链接需要本机有 Visual Studio C++ 工具链，和 rustup 的默认一样。
 
@@ -295,6 +319,8 @@ Rust 的历史有一百多行，即使折叠到每个版本线也只显示最前
 用官方安装器（`Git-*.exe`），和下载页一致。安装器会配好 shell 集成和凭据管理器，那是安装器自己的决定，不是 EnvXX 的。
 
 版本号带重打包序号——`2.56.0.windows.1` 到 `.4` 是同一个上游版本的四个不同构建，所以保留完整 tag。`search` 每个上游版本只显示最新一次重打包，`--all` 全部列出。
+
+版本列表走 tags 接口（约 200 KB）而不是 releases（翻到底要下约 9 MB）。tags 不带资产信息，所以 arm64 用上游第一次发布 arm64 安装器的版本 `2.47.1` 作为下限，x64 有完整历史。
 
 ### 安装器应用
 
@@ -325,22 +351,42 @@ envxx python3.11 black .
 
 ### 镜像
 
-网络慢可以指向镜像：
+默认就指向国内可用的镜像，海外或走代理的环境用 `ENVXX_NO_MIRROR=1` 一次全关。每个变量单独置空只关那一项，显式赋值则覆盖默认：
 
-| 变量 | 覆盖范围 |
-| --- | --- |
-| `ENVXX_GITHUB_MIRROR` | github.com 页面和 Release 下载 |
-| `ENVXX_GITHUB_API` | api.github.com |
-| `ENVXX_GITHUB_RAW` | raw.githubusercontent.com |
-| `ENVXX_NODE_DIST` | nodejs.org/dist |
-| `ENVXX_RUST_DIST` | static.rust-lang.org/dist |
-| `ENVXX_CCSWITCH_MIRROR` | CC Switch 自己的 CDN，默认 `dl.ccswitch.io` |
+| 变量 | 默认值 | 覆盖范围 |
+| --- | --- | --- |
+| `ENVXX_GITHUB_MIRROR` | `mirrors.ustc.edu.cn/github-release` | Temurin 的 JDK、Git for Windows、DBeaver 等 GitHub Release 资产 |
+| `ENVXX_PBS_DIST` | `cdn.npmmirror.com/binaries/python-build-standalone` | python-build-standalone 的构建包 |
+| `ENVXX_NODE_DIST` | `mirrors.ustc.edu.cn/node` | nodejs.org/dist（索引、资产、SHASUMS256） |
+| `ENVXX_RUST_DIST` | `mirrors.ustc.edu.cn/rust-static/dist` | static.rust-lang.org/dist（组件包和 `.sha256`） |
+| `ENVXX_GITHUB_API` | 无（官方） | api.github.com |
+| `ENVXX_GITHUB_RAW` | 无（官方） | raw.githubusercontent.com |
+| `ENVXX_CCSWITCH_MIRROR` | `dl.ccswitch.io` | CC Switch 自己的 CDN |
 
-Go 从 `dl.google.com` 下载，JDK 走 Adoptium 的 API，两者都不在镜像变量覆盖范围内。Rust 的版本列表走 GitHub tags，下载和 sha256 校验文件走 `static.rust-lang.org`，所以 `ENVXX_GITHUB_API` 和 `ENVXX_RUST_DIST` 都可能要用上。
+`ENVXX_GITHUB_MIRROR` 认两种形态，按顺序试，都失败才回落官方：`<mirror>/<owner>/<repo>/<tag>/<file>`（USTC 这类路径重写）和 `<mirror>/<owner>/<repo>/releases/download/<tag>/<file>`（gh-proxy 这类前缀代理）。所以同一个变量既适合镜像站，也适合 `https://gh-proxy.com`。
+
+几个默认值是按 httpx 实测挑的，不是按 curl。有两点值得记着：
+
+- `mirrors.cloud.tencent.com` 用不了。它对 Python 的 TLS 指纹回一个 567 质询页（988 字节的脚本），curl 能过、httpx 不能，所以不在默认值里。
+- USTC 的 python-build-standalone 目录只是 302 跳回 github.com，没有自己的缓存，所以 Python 走 npmmirror，其余走 USTC。
+
+镜像覆盖不到的：opencode、dufs、CC Switch、7-Zip、Windows Terminal、Notepad--、MarkText 在 USTC 上没有镜像，`envxx self-update` 也没有（mikigo/EnvXX 不在镜像站里）。这些仍然直连 github.com。
+
+校验和永远优先从发布方取，镜像只提供字节：镜像不能用自己的摘要替代上游的。
+
+### 下载连接数
+
+大于 8 MB 的文件默认用 4 条连接分段下载（`ENVXX_DOWNLOAD_CONNECTIONS` 可调，设 `1` 关闭）：
+
+```bash
+ENVXX_DOWNLOAD_CONNECTIONS=8 envxx python3.12 install
+```
+
+分段只在服务端支持 Range 时启用，不支持就退回单流。会对并发限流的镜像（USTC 就是，4 条连接只放行 1 条）在第一次被回 429 后改走单流，并在本次运行里记住这个 host，后面的文件不再探测。
 
 ### 限流
 
-GitHub API 未登录每小时 60 次，设 `GITHUB_TOKEN` 提到 5000。大文件支持断点续传，中断的安装会在下次运行时检测到并重做。
+GitHub API 未登录每小时 60 次，设 `GITHUB_TOKEN` 提到 5000。元数据缓存一周，过期后用 `If-None-Match` / `If-Modified-Since` 重新验证，命中 `304` 时不重下。大文件支持断点续传，分段下载的分片状态也能跨进程续上。
 
 ## 各工具的细节
 

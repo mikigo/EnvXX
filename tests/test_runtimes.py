@@ -328,11 +328,27 @@ def test_rust_plan_targets_the_host_triple(plat, arch, triple):
     provider = RustProvider(Platform(plat, arch))
     provider._versions = []
     plan = provider.plan("1.91.0")
-    name = f"rust-1.91.0-{triple}.tar.xz"
-    assert plan.asset.filename == name
-    assert plan.asset.url == f"https://static.rust-lang.org/dist/{name}"
-    assert plan.asset.format == "tar.xz"
-    assert plan.asset.sha256_url == f"https://static.rust-lang.org/dist/{name}.sha256"
+    parts = {asset.filename for asset in plan.all_assets()}
+    # one tarball per component, all for this host
+    assert parts == {
+        f"rustc-1.91.0-{triple}.tar.xz",
+        f"cargo-1.91.0-{triple}.tar.xz",
+        f"rust-std-1.91.0-{triple}.tar.xz",
+        f"rustfmt-1.91.0-{triple}.tar.xz",
+        f"clippy-1.91.0-{triple}.tar.xz",
+    } | ({f"rust-mingw-1.91.0-{triple}.tar.xz"} if "windows-gnu" in triple else set())
+    for asset in plan.all_assets():
+        assert asset.url == f"https://static.rust-lang.org/dist/{asset.filename}"
+        assert asset.format == "tar.xz"
+        assert asset.sha256_url == f"{asset.url}.sha256"
+
+
+def test_rust_plan_fetches_components_not_the_bundle():
+    plan = RustProvider(Platform("windows", "x64")).plan("1.91.0")
+    # the bundle is one file of ~290 MB; the components add up to ~151 MB
+    assert plan.asset.filename == "rustc-1.91.0-x86_64-pc-windows-gnu.tar.xz"
+    assert len(plan.all_assets()) == 6
+    assert all("rust-1.91.0-" not in a.filename for a in plan.all_assets())
 
 
 def test_rust_plan_merges_the_component_tree_at_the_root():

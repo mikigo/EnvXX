@@ -13,7 +13,10 @@ from .spec import Asset, InstallPlan, ToolSpec, VersionInfo
 # the way the upstream project intends, which a hand-unpacked tree does not.
 _REPO = "https://api.github.com/repos/git-for-windows/git"
 _DOWNLOAD = "https://github.com/git-for-windows/git/releases/download"
-_PAGE = 30
+# The tags endpoint lists the whole history in a couple of hundred KB; the
+# releases endpoint embeds every asset of every release and needs ten-odd
+# pages of several MB each to reach the same list.
+_PAGE = 100
 
 GIT_SPEC = ToolSpec(
     name="git",
@@ -22,6 +25,8 @@ GIT_SPEC = ToolSpec(
     summary="Git for Windows installer from git-scm.com",
     selector_prefixes=("git",),
     installer=True,
+    # the tags endpoint carries no asset digests, and asking the releases API
+    # per tag would undo the reason for switching to tags
     checksum="none",
 )
 
@@ -32,6 +37,15 @@ _TAG_RE = re.compile(r"^v(?P<version>\d+(?:\.\d+)+\.windows\.\d+)$")
 
 # host arch -> the suffix in the installer name
 _ARCH = {"x64": "64-bit", "arm64": "arm64"}
+
+# The first release with an arm64 installer. Every stable release from here
+# on ships one, and the tags endpoint cannot tell which assets a tag has, so
+# an arm64 listing is floored here instead of asking per tag.
+_ARM64_FLOOR = (2, 47, 1)
+
+# A mirror indexes a release under its display name, not its tag: USTC has
+# 'Git for Windows v2.56.1.windows.2/' where the tag is 'v2.56.1.windows.2'.
+_RELEASE_NAME = "Git for Windows v{version}"
 
 
 class GitProvider(AppProvider):
@@ -63,23 +77,20 @@ class GitProvider(AppProvider):
         page = 1
         while True:
             batch = http.get_json(
-                f"{_REPO}/releases?per_page={_PAGE}&page={page}",
-                f"git-releases-{page}",
+                f"{_REPO}/tags?per_page={_PAGE}&page={page}",
+                f"git-tags-{page}",
             )
             if not isinstance(batch, list):
-                raise NetworkError("unexpected git-for-windows releases payload")
+                raise NetworkError("unexpected git-for-windows tags payload")
             if not batch:
                 break
 
-            for release in batch:
-                if release.get("prerelease") or release.get("draft"):
-                    continue
-                match = _TAG_RE.match(str(release.get("tag_name", "")))
+            for tag in batch:
+                match = _TAG_RE.match(str(tag.get("name", "")))
                 if not match:
                     continue
                 version = match.group("version")
-                names = {str(a.get("name", "")) for a in release.get("assets") or ()}
-                if self._asset_name(version) not in names:
+                if not self._has_installer(version):
                     continue
                 result.append(VersionInfo(version=version))
 
@@ -90,6 +101,17 @@ class GitProvider(AppProvider):
         if not result:
             raise NetworkError("git-for-windows has no release with an installer")
         return result
+
+    def _has_installer(self, version: str) -> bool:
+        """Whether this tag ships an installer for our arch, without asking.
+
+        Tags say nothing about assets. x64 has had an installer for every
+        release, arm64 only from 2.47.1 on, so the floor is the whole check.
+        """
+        if self._arch != "arm64":
+            return True
+        base = version.split(".windows.")[0]
+        return version_key(base) >= _ARM64_FLOOR
 
     def _asset_name(self, version: str) -> str:
         """Map a tag's version part to the installer's file name.
@@ -113,6 +135,8 @@ class GitProvider(AppProvider):
                 # an installer: downloaded and offered to the user, never
                 # unpacked and never run by envxx on its own
                 format="exe",
+                # the mirror indexes this release by its display name
+                mirror_ref=_RELEASE_NAME.format(version=version),
             ),
             download_only=True,
         )

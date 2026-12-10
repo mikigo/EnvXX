@@ -9,44 +9,25 @@ from envxx.providers.git_provider import GitProvider
 from envxx.versions import best_match, version_key
 
 
-def _release(tag: str, assets: list[str], *, prerelease: bool = False) -> dict:
-    return {
-        "tag_name": tag,
-        "prerelease": prerelease,
-        "draft": False,
-        "assets": [{"name": name} for name in assets],
-    }
+def _tag(name: str) -> dict:
+    return {"name": name}
 
 
-_GIT_RELEASES = [
-    # the first repackaging drops its number from the file name
-    _release("v2.56.1.windows.1", [
-        "Git-2.56.1-64-bit.exe",
-        "Git-2.56.1-arm64.exe",
-        "Git-2.56.1-64-bit.exe",
-        "PortableGit-2.56.1-64-bit.7z.exe",
-        "Git-2.56.1-64-bit.exe",
-    ]),
-    # later repackagings fold the number into the version
-    _release("v2.56.0.windows.4", [
-        "Git-2.56.0.4-64-bit.exe",
-        "Git-2.56.0.4-arm64.exe",
-    ]),
-    _release("v2.56.0.windows.1", [
-        "Git-2.56.0-64-bit.exe",
-        "Git-2.56.0-arm64.exe",
-    ]),
-    _release("v2.55.0.windows.2", [
-        "Git-2.55.0.2-64-bit.exe",
-    ]),
-    _release("v2.57.0-rc0.windows.1", [
-        "Git-2.57.0-rc0-64-bit.exe",
-    ], prerelease=True),
+# The catalogue comes from the tags endpoint now, so release candidates are
+# filtered by the tag pattern and the arm64 floor does the per-arch work.
+_GIT_TAGS = [
+    _tag("v2.56.1.windows.1"),
+    _tag("v2.56.0.windows.4"),
+    _tag("v2.56.0.windows.1"),
+    _tag("v2.55.0.windows.2"),
+    _tag("v2.57.0-rc0.windows.1"),
+    _tag("v2.46.0.windows.1"),
+    _tag("not-a-version"),
 ]
 
 
-def _git(plat, monkeypatch, releases=None):
-    payload = _GIT_RELEASES if releases is None else releases
+def _git(plat, monkeypatch, tags=None):
+    payload = _GIT_TAGS if tags is None else tags
     monkeypatch.setattr(
         "envxx.http.get_json",
         lambda url, *a, **k: payload if "page=1" in url else [],
@@ -103,6 +84,7 @@ def test_git_lists_every_repackaging(win, monkeypatch):
         "2.56.0.windows.4",
         "2.56.0.windows.1",
         "2.55.0.windows.2",
+        "2.46.0.windows.1",
     ]
 
 
@@ -115,14 +97,19 @@ def test_git_hides_release_candidates(win, monkeypatch):
 def test_git_display_collapses_repackagings(win, monkeypatch):
     shown = [i.version for i in _git(win, monkeypatch).display_versions()]
     # one row per upstream version, newest first
-    assert shown == ["2.56.1.windows.1", "2.56.0.windows.4", "2.55.0.windows.2"]
+    assert shown == ["2.56.1.windows.1", "2.56.0.windows.4", "2.55.0.windows.2", "2.46.0.windows.1"]
 
 
-def test_git_filters_by_asset_for_the_arch(win, monkeypatch):
-    # an x64 machine must not be offered a build with only an arm64 installer
-    arm_only = _release("v2.58.0.windows.1", ["Git-2.58.0-arm64.exe"])
-    provider = _git(win, monkeypatch, [arm_only, *_GIT_RELEASES])
-    assert "2.58.0.windows.1" not in [i.version for i in provider.search()]
+def test_git_hides_versions_older_than_the_first_arm64_build(monkeypatch):
+    # 2.46.0 has an x64 installer but predates arm64, and the tags endpoint
+    # cannot tell, so the floor keeps it off an arm64 machine
+    arm = _git(Platform("windows", "arm64"), monkeypatch)
+    assert "2.46.0.windows.1" not in [i.version for i in arm.search()]
+    assert "2.56.1.windows.1" in [i.version for i in arm.search()]
+
+    # x64 machines keep the whole history
+    x64 = _git(Platform("windows", "x64"), monkeypatch)
+    assert "2.46.0.windows.1" in [i.version for i in x64.search()]
 
 
 def test_git_plan_points_at_the_installer(win, monkeypatch):
@@ -134,11 +121,35 @@ def test_git_plan_points_at_the_installer(win, monkeypatch):
     assert plan.download_only is True
 
 
+def test_git_tells_the_mirror_the_release_name(win, monkeypatch):
+    # the mirror indexes the release by its display name, not by the tag
+    plan = _git(win, monkeypatch).plan("2.56.1.windows.1")
+    assert plan.asset.mirror_ref == "Git for Windows v2.56.1.windows.1"
+
+
 def test_git_is_an_installer():
-    # the official installer is what the project's download page offers, and
-    # it sets up shell integration in the way upstream intends
-    assert GitProvider.spec.installer is True
-    assert GitProvider.spec.entrypoints == ()
+    from envxx.providers.git_provider import GIT_SPEC
+
+    assert GIT_SPEC.installer is True
+    assert GIT_SPEC.entrypoints == ()
+
+
+def test_git_refuses_non_windows():
+    with pytest.raises(UnsupportedPlatform):
+        GitProvider(Platform("linux", "x64"))
+
+
+def test_git_tags_payload_is_used_not_releases(tmp_path, monkeypatch):
+    seen: list[str] = []
+
+    def get_json(url, *a, **k):
+        seen.append(url)
+        return _GIT_TAGS if "page=1" in url else []
+
+    monkeypatch.setattr("envxx.http.get_json", get_json)
+    GitProvider(Platform("windows", "x64")).search()
+    assert all("/tags" in url for url in seen)
+    assert all("/releases?" not in url for url in seen)
 
 
 @pytest.mark.parametrize("plat", ["linux", "macos"])
@@ -149,7 +160,7 @@ def test_git_is_windows_only(plat, monkeypatch):
 
 def test_git_reports_when_nothing_matches(win, monkeypatch):
     with pytest.raises(NetworkError):
-        _git(win, monkeypatch, releases=[]).search()
+        _git(win, monkeypatch, tags=[]).search()
 
 
 def test_git_is_registered():

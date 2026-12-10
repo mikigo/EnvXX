@@ -54,10 +54,14 @@ def _member_relpath(
     """Install path for one archive member, or '' to skip it.
 
     'components' handles bundles that group files per component under a
-    wrapper directory (<product>/<component>/<file>), which is how Rust's
-    standalone tarballs are laid out: only the named components are kept, and
-    their directory is folded away so the components merge at the root the
-    same way their own installer merges them.
+    wrapper directory (<product>/<component>/<file>). Two shapes exist:
+
+    - Rust's own bundle, <bundle>/<component>/<file>, where the component
+      directory is folded away so the components merge at the root the same
+      way their own installer merges them;
+    - the per-component tarballs static.rust-lang.org publishes under
+      <name>-<version>-<host>/<component>/<file>, which have the same two
+      leading levels and therefore land the same way.
 
     Iterating rather than getmembers() matters here: a Rust bundle carries
     around 50k entries, most of them documentation we skip, and streaming

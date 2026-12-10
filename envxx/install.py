@@ -22,7 +22,7 @@ def _expected_sha256(asset: Asset, checksum: str) -> str | None:
     if not asset.sha256_url:
         return None
 
-    text = http.get_text(asset.sha256_url)
+    text = http.get_checksum_text(asset.sha256_url)
     if checksum == "sha256_file":
         # a file holding nothing but the hex digest
         candidate = text.strip().split()[0] if text.strip() else ""
@@ -53,8 +53,19 @@ def _cache_name(version: str, filename: str) -> str:
     return f"{version}-{filename}"
 
 
-def install(provider: Provider, version: str, *, quiet: bool = False) -> Path:
+def install(
+    provider: Provider,
+    version: str,
+    *,
+    quiet: bool = False,
+    scope: str | None = None,
+) -> Path:
     """Install a version and return its directory. No-op if already present.
+
+    'scope' is 'project', 'global', or None for the rule that applies to this
+    kind of tool: a runtime installs into the project (creating its store when
+    there is none), an application always into the global store. Deciding it
+    here as well as in the CLI keeps a provider caller honest.
 
     A version directory only counts as installed when its entrypoints are
     actually there. An interrupted download, a full disk or a deleted file
@@ -65,7 +76,13 @@ def install(provider: Provider, version: str, *, quiet: bool = False) -> Path:
     tool = provider.spec.name
     # runtimes may live in a project store; applications never do
     kind = provider.spec.kind
-    scoped = kind == "runtime"
+    if scope is None:
+        scope = "project" if kind == "runtime" else "global"
+    if kind != "runtime":
+        # an application has no project form; accepting the flag and ignoring
+        # it beats failing a command whose intent is unambiguous
+        scope = "global"
+    scoped = scope == "project" and not os.environ.get(store.HOME_ENV)
     plan = provider.plan(version)
 
     # An installer is fetched, never unpacked or run: the user double-clicks
@@ -74,7 +91,19 @@ def install(provider: Provider, version: str, *, quiet: bool = False) -> Path:
     if plan.download_only:
         return _fetch_installer(provider, plan, quiet=quiet)
 
-    target = store.version_dir(tool, version, kind=kind, scoped=scoped)
+    if scoped:
+        # install is what creates a project store now that 'init' is gone
+        root, created = store.ensure_project()
+        if created:
+            note = _note_created_project(root)
+            if not quiet and note:
+                console.print(f"[dim]{note}[/dim]")
+
+    target = (
+        store.install_root(kind, scoped) / kind / tool / version
+        if kind == "runtime"
+        else store.version_dir(tool, version, kind=kind, scoped=False)
+    )
     if _is_complete(provider, version, target):
         return target
     if target.is_dir():
@@ -82,7 +111,7 @@ def install(provider: Provider, version: str, *, quiet: bool = False) -> Path:
             console.print(
                 f"[yellow]{tool} {version} is present but incomplete, reinstalling[/yellow]"
             )
-        store.remove_version(tool, version, kind=kind, scoped=scoped)
+        store.remove_path(target)
 
     store.ensure_dirs(scoped=scoped)
     with store.install_lock(tool, version):
@@ -90,36 +119,47 @@ def install(provider: Provider, version: str, *, quiet: bool = False) -> Path:
         if _is_complete(provider, version, target):
             return target
         if target.is_dir():
-            store.remove_version(tool, version, kind=kind, scoped=scoped)
+            store.remove_path(target)
 
         asset = plan.asset
         if not quiet:
             console.print(f"[dim]installing {tool} {version} ({asset.filename})[/dim]")
 
-        dest = store.downloads_dir() / _cache_name(version, asset.filename)
-        expected = _expected_sha256(asset, provider.spec.checksum)
-        if dest.is_file() and expected and http.sha256_file(dest) != expected.lower():
-            dest.unlink()
-        if not dest.is_file():
-            http.download(asset.url, dest, expected=expected, show_progress=not quiet)
+        parts = plan.all_assets()
+        downloads: list[Path] = []
+        for item in parts:
+            dest = store.downloads_dir() / _cache_name(version, item.filename)
+            expected = _expected_sha256(item, provider.spec.checksum)
+            if dest.is_file() and expected and http.sha256_file(dest) != expected.lower():
+                dest.unlink()
+            if not dest.is_file():
+                http.download(
+                    item.url,
+                    dest,
+                    expected=expected,
+                    show_progress=not quiet,
+                    ref=item.mirror_ref,
+                )
+            downloads.append(dest)
 
-        staging = store.temp_dir(tool, kind=kind, scoped=scoped)
+        staging = store.temp_beside(target)
         try:
             if asset.format == "exe":
-                archive.copy_single(dest, staging, name=plan.single_name)
+                archive.copy_single(downloads[0], staging, name=plan.single_name)
             else:
-                archive.extract(
-                    dest,
-                    staging,
-                    strip_top=plan.strip_top,
-                    components=plan.components,
-                )
+                for archive_path in downloads:
+                    archive.extract(
+                        archive_path,
+                        staging,
+                        strip_top=plan.strip_top,
+                        components=plan.components,
+                    )
 
             _verify_entrypoints(provider, version, staging)
 
             target.parent.mkdir(parents=True, exist_ok=True)
             if target.exists():
-                store.remove_version(tool, version, kind=kind, scoped=scoped)
+                store.remove_path(target)
             store.activate(staging, target)
         finally:
             if staging.exists():
@@ -227,6 +267,37 @@ def launch_installer(path: Path, *, quiet: bool) -> bool:
         "[dim]the installer window is open; finish or close it when ready[/dim]"
     )
     return True
+
+
+def _note_created_project(root: Path) -> str:
+    """Announce a store that appeared as a side effect of installing.
+
+    Silence here would be the worst part of dropping 'init': a runtime and a
+    directory would show up in someone's checkout with no explanation. The
+    .gitignore line is added when the file is already there, and mentioned
+    rather than created when it is not.
+    """
+    message = f"created {store.display_path(root)} for this project"
+    parent = root.parent
+    gitignore = parent / ".gitignore"
+    if not gitignore.is_file():
+        return message + " (no .gitignore here; consider adding .envxx/)"
+    try:
+        text = gitignore.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return message
+    if store.PROJECT_DIR in {
+        line.strip().rstrip("/") for line in text.splitlines() if line.strip()
+    }:
+        return message
+    try:
+        prefix = "" if not text or text.endswith("\n") else "\n"
+        gitignore.write_text(
+            f"{text}{prefix}{store.PROJECT_DIR}/\n", encoding="utf-8"
+        )
+    except OSError:
+        return message + f" (could not add .envxx/ to {gitignore.name})"
+    return message + f" (added .envxx/ to {gitignore.name})"
 
 
 def _is_complete(provider: Provider, version: str, target: Path) -> bool:

@@ -93,22 +93,27 @@ class Provider(ABC):
         return [relpath]
 
     def entrypoint_path(
-        self, version: str, name: str | None = None, *, global_only: bool = False
+        self,
+        version: str,
+        name: str | None = None,
+        *,
+        scope: str | None = None,
     ) -> Path:
         """Where an entry point lives inside a version directory.
 
-        'global_only' ignores a project store. A shim written into PATH must
-        point at the machine-wide install, because PATH is read from every
-        directory and a project copy disappears with its checkout.
+        'scope' is 'project', 'global' or None. None means the cwd decides,
+        which is right for a command run inside a checkout. A caller that
+        resolved a version in a store it already knows -- run() after picking
+        the project copy over the global one -- must pass that scope
+        explicitly, or the lookup searches the other store and reports the
+        executable missing. A shim passes 'global': PATH outlives any one
+        checkout, so its target must be the machine-wide install.
         """
         from .. import store
 
         entry: EntryPoint = self.spec.entrypoint(name)
         root = store.version_dir(
-            self.spec.name,
-            version,
-            kind=self.spec.kind,
-            scoped=self.spec.kind == "runtime" and not global_only,
+            self.spec.name, version, kind=self.spec.kind, scope=scope
         )
         candidates = self.entrypoint_candidates(entry.name, version)
         for relpath in candidates:
@@ -117,7 +122,9 @@ class Provider(ABC):
                 return path
         return root / candidates[0]
 
-    def script_path(self, version: str, name: str) -> Path | None:
+    def script_path(
+        self, version: str, name: str, *, scope: str | None = None
+    ) -> Path | None:
         """A console script that pip (or a package manager) left in the version dir.
 
         'envxx python3.11 envxx' after 'envxx python3.11 pip install -e .' is
@@ -131,10 +138,7 @@ class Provider(ABC):
         from .. import store
 
         root = store.version_dir(
-            self.spec.name,
-            version,
-            kind=self.spec.kind,
-            scoped=self.spec.kind == "runtime",
+            self.spec.name, version, kind=self.spec.kind, scope=scope
         )
         for sub in self.spec.script_dirs:
             for suffix in self.platform.script_suffixes:

@@ -68,7 +68,7 @@ def _target_command(provider, version: str) -> tuple[Path, list[str]]:
     """
     from .run import resolve_command
 
-    return resolve_command(provider, version, global_only=True)
+    return resolve_command(provider, version, scope="global")
 
 
 def _relative_target(shim: Path, exe: Path, leading: list[str]) -> str:
