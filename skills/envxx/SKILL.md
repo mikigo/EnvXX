@@ -164,7 +164,7 @@ Windows 用改名法替换（旧文件挪成 `.old`，下次启动清扫），�
 
 **只有运行时能进项目级。** 优先级：`ENVXX_HOME` → 从 cwd 向上找到的项目级 `.envxx`（仅 runtime） → `~/.envxx`。
 
-**没有 `envxx init` 了。** `envxx <runtime> install` 默认就装进当前目录的 `./.envxx`，目录不存在时自动创建（含 `.project` 标记；已有 `.gitignore` 时追加 `.envxx/`，没有则只提示）。安装前先向上找已存在的 store，所以从子目录安装仍落在仓库根。查找在家目录和第一个含 `.git` 的目录停止。`-g` / `--global` 写到 `~/.envxx`，放在工具名前或后都认（`envxx -g python3.11 x.py`、`envxx python3.11 -g x.py`），但只在参数开头位置识别，之后的 `-g` 属于工具本身。
+**`envxx init` 现在只生成 `envxx.toml`**（从版本文件检测，或 `--python 3.11` 等显式指定），不创建 `.envxx`、不安装、不写 lock；下一步是 `envxx sync`。`envxx <runtime> install` 仍默认装进当前目录的 `./.envxx`，目录不存在时自动创建（含 `.project` 标记；已有 `.gitignore` 时追加 `.envxx/`，没有则只提示）。安装前先向上找已存在的 store，所以从子目录安装仍落在仓库根。查找在家目录和第一个含 `.git` 的目录停止。`-g` / `--global` 写到 `~/.envxx`，放在工具名前或后都认（`envxx -g python3.11 x.py`、`envxx python3.11 -g x.py`），但只在参数开头位置识别，之后的 `-g` 属于工具本身。
 
 run 的优先级：项目有就用项目，项目没有再用全局，都没有才装进项目。`-g` 跳过前两步。
 
@@ -172,6 +172,12 @@ run 的优先级：项目有就用项目，项目没有再用全局，都没有�
 
 - 装 runtime 默认进项目，要进全局加 `-g`；装应用永远进全局，`-g` 无作用。
 - `envxx <tool> list` 同时列两个 store，`store` 列标出来源；`list -g` 只看全局。用户问"为什么看不到某版本"，先看 `store` 列，或用 `-g` 确认。
+
+### 项目环境（`envxx.toml`）
+
+仓库可以把运行时版本声明下来：`envxx init` 从 `.python-version`、`.nvmrc`、`go.mod`、`rust-toolchain.toml` 等生成 `envxx.toml`（或用 `--python 3.11` 显式指定），`envxx sync` 安装并写 `envxx.lock`，`envxx sync --locked --offline` 用于 CI，`envxx status` 显示 requested/locked/installed 三方状态，`envxx exec -- <cmd>` 只在项目 runtime 的 PATH 下执行。`envxx sync --import` 等价于 init + sync。
+
+`envxx.lock` 只锁运行时精确版本和原生 lock 的 sha256；语言包依赖仍由 `uv.lock`、`package-lock.json`、`Cargo.lock`、`go.sum` 负责。项目 runtime 本身就是隔离环境，不创建 venv。`sync` 会调用原生管理器：Python 用 pip/uv，Node 检测 npm/pnpm/yarn/bun，Go 用 `go mod download`，Rust 用 `cargo fetch`，JDK 用 Maven/Gradle wrapper。`-U` / `--update` 才会绕过 downloads 缓存去查新版本。`status` 会同时显示运行时和依赖锁的漂移（`--json` 给机器读）；`task`/`shell` 在项目环境里执行。
 
 ## 扩展：加一个工具
 

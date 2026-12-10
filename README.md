@@ -270,11 +270,76 @@ run 的优先级是：项目里有就用项目（那是显式安装的意图，`
 
 `list` 会同时列出两个 store，用 `store` 一列标出来源；`list -g` 只看全局。
 
-### 删除 `init`
+### 项目环境（`envxx.toml`）
 
-`envxx init` 没有了。老的 store 带着 `.project` 标记，新逻辑会直接把它当成已存在的项目 store，不需要迁移。
+不想记“这个仓库装过哪个版本”，就把它写下来：
 
-老版本用平铺的 `tools/` 目录，第一次运行新版本时自动迁移：运行时进 `runtime/`，应用进 `app/`。
+```bash
+envxx init                       # 从版本文件或 --python 等生成 envxx.toml，不安装
+envxx sync --import              # 同上，并立即安装
+envxx sync                       # 安装运行时 + 原生包管理器依赖，写 envxx.lock
+envxx sync --locked --offline    # CI：严格按 lock，只用已缓存的东西
+envxx status                     # 运行时 + 依赖锁的漂移状态
+envxx status --json              # 同样的状态，机器可读
+envxx exec -- pytest -q          # 在项目环境里跑命令
+envxx task test                  # 跑 [tasks] 里的任务
+envxx shell                      # 进入项目环境的子 shell
+```
+
+```toml
+# envxx.toml
+[project]
+name = "myapp"
+
+[runtime]
+python = "3.11"
+node = "22"
+go = "1.27"
+jdk = "21"
+rust = "1.91"
+
+[python]
+manager = "auto"          # auto | pip | uv
+requirements = "requirements.txt"
+
+[node]
+manager = "auto"          # auto | npm | pnpm | yarn | bun
+
+[env]
+APP_ENV = "dev"
+
+[tasks]
+test = "pytest -q"
+lint = { cmd = "ruff check .", env = { RUFF_CACHE_DIR = ".envxx/ruff" } }
+```
+
+- `envxx.lock` 只锁运行时精确版本和原生 lock 文件的 sha256；`uv.lock`、`package-lock.json`、`Cargo.lock`、`go.sum` 仍然是包依赖的唯一真相。`envxx.toml` 和 `envxx.lock` 都提交，`.envxx/` 忽略。
+- `sync` 先看项目里已安装的匹配版本，再看 `downloads/` 的缓存；都没有才查远端。想检查新补丁用 `envxx lock -U` / `envxx sync -U`。
+- `--locked` 发现 manifest、运行时锁或原生 lock 的 sha256 不一致会直接失败，适合 CI。
+- `envxx.lock` 目前按当前平台解析版本；换到另一个平台时，如果该版本在该平台不存在，`sync` 会明确报错，而不是悄悄换版本。
+- `exec` 只把**项目 store** 放到 PATH 最前面，不会偷偷用全局版本；缺的运行时版本会先补装。
+- 项目级 runtime 本身就是一个隔离环境：`envxx python3.11 pip install X` 装进项目 runtime 的 `site-packages`，不创建 venv，也不需要 `.venv`。
+- Python 依赖：`requirements.txt` 用 pip；有 `uv.lock` 时用 uv（`uv export --frozen` + `uv pip sync`），不会创建 `.venv`；只有 `pyproject.toml` 时用 uv 生成 `uv.lock` 再同步。
+- Node 依赖：自动识别 `package-lock.json` / `pnpm-lock.yaml` / `yarn.lock` / `bun.lock`，默认使用 frozen/locked 安装。
+- Go：`go mod download` + `go mod verify`，并设置 `GOTOOLCHAIN=local`，不让 Go 自己下载另一个版本。
+- Rust：`cargo fetch`，`--locked` 时加 `--locked`。
+- JDK：有 `pom.xml`/`build.gradle` 时调用 Maven/Gradle wrapper 解析依赖；`exec`/`task` 会设置 `JAVA_HOME`。
+- 依赖锁的 sha256 记录在 `envxx.lock` 的 `[packages.*]` 下；`status` 会显示 `ok` / `changed` / `no native lock` 等状态。
+- monorepo 目前按“最近的一个 `envxx.toml`”工作，`.envxx` 可以共用仓库根的那一份；没有每包 venv，同一个 Python runtime 的依赖会被多个包共享。需要完全隔离的依赖时，拆成独立仓库或等 workspace 支持。
+
+### `init` 和 `sync --import`
+
+`envxx init` 只生成 `envxx.toml`：
+
+```bash
+envxx init                                  # 从 .python-version、.nvmrc、go.mod 等检测
+envxx init --python 3.11 --node 22          # 没有版本文件时显式指定
+envxx init --force                          # 覆盖已有 envxx.toml
+```
+
+它**不创建 `.envxx`、不安装运行时、不写 lock**；下一步是 `envxx sync`。`envxx sync --import` 等价于 `init` + `sync`。
+
+旧的“`init` 创建项目 store”已经删除：现在安装 runtime 会自动创建 `.envxx`。老 store 带着 `.project` 标记，新逻辑会直接把它当成已存在的项目 store，不需要迁移。老版本用平铺的 `tools/` 目录，第一次运行新版本时自动迁移：运行时进 `runtime/`，应用进 `app/`。
 
 ## 存储
 

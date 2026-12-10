@@ -163,13 +163,24 @@ def display_path(path: Path) -> str:
     project = project_store()
     if project is not None:
         try:
-            return "./.envxx/" + path.relative_to(project).as_posix()
+            relative = path.relative_to(project)
         except ValueError:
             pass
+        else:
+            return (
+                "./.envxx"
+                if relative == Path(".")
+                else f"./.envxx/{relative.as_posix()}"
+            )
     try:
-        return "~/.envxx/" + path.relative_to(global_home()).as_posix()
+        relative = path.relative_to(global_home())
     except ValueError:
         return str(path)
+    return (
+        "~/.envxx"
+        if relative == Path(".")
+        else f"~/.envxx/{relative.as_posix()}"
+    )
 
 
 def init_project(root: Path | None = None) -> tuple[Path, bool]:
@@ -401,7 +412,7 @@ def is_installed_at(tool: str, version: str, kind: str, scope: str | None) -> bo
     return version_dir(tool, version, kind=kind, scope=scope).is_dir()
 
 
-def ensure_dirs(scoped: bool = False) -> None:
+def ensure_dirs(scoped: bool = False, start: Path | None = None) -> None:
     """Create the directories an install needs.
 
     downloads/ and cache/ belong to the machine, so they are made once in
@@ -409,7 +420,7 @@ def ensure_dirs(scoped: bool = False) -> None:
     """
     paths = [cache_dir(), downloads_dir(), locks_dir()]
     if scoped:
-        root = project_store()
+        root = project_store(start)
         if root is not None:
             paths.append(root / "runtime")
     paths.append(global_home() / "app")
@@ -434,17 +445,18 @@ def versions_in(root: Path, tool: str, kind: str) -> list[str]:
     )
 
 
-def install_root(kind: str, scoped: bool) -> Path:
+def install_root(kind: str, scoped: bool, start: Path | None = None) -> Path:
     """The store root an install writes into, project one created on demand.
 
     Install is the command that creates a project store now that 'init' is
     gone, so it cannot use kind_dir(): that resolves an existing store and
     silently falls back to the global one. This returns the path the caller
-    asked for, and the caller creates it.
+    asked for, and the caller creates it. 'start' is the project root a
+    manifest addressed the install from; without it the cwd decides.
     """
     if not scoped or os.environ.get(HOME_ENV):
         return global_home()
-    return project_target()
+    return project_target(start)
 
 
 def store_for(kind: str, scope: str | None = None) -> Path:

@@ -85,6 +85,7 @@ def install(
     quiet: bool = False,
     scope: str | None = None,
     update: bool = False,
+    project_root: Path | None = None,
 ) -> Path:
     """Install a version and return its directory. No-op if already present.
 
@@ -92,6 +93,10 @@ def install(
     kind of tool: a runtime installs into the project (creating its store when
     there is none), an application always into the global store. Deciding it
     here as well as in the CLI keeps a provider caller honest.
+
+    'project_root' is the directory a manifest addressed the install from. A
+    sync run from a subdirectory must land in the project's store, not in a
+    new .envxx next to the subdirectory; None keeps the cwd rule.
 
     'update' ignores archives already in downloads/ and asks the provider's
     catalogue for the plan. Without it, a complete cached archive is installed
@@ -129,14 +134,14 @@ def install(
 
     if scoped:
         # install is what creates a project store now that 'init' is gone
-        root, created = store.ensure_project()
+        root, created = store.ensure_project(project_root)
         if created:
             note = _note_created_project(root)
             if not quiet and note:
                 console.print(f"[dim]{note}[/dim]")
 
     target = (
-        store.install_root(kind, scoped) / kind / tool / version
+        store.install_root(kind, scoped, start=project_root) / kind / tool / version
         if kind == "runtime"
         else store.version_dir(tool, version, kind=kind, scoped=False)
     )
@@ -149,7 +154,7 @@ def install(
             )
         store.remove_path(target)
 
-    store.ensure_dirs(scoped=scoped)
+    store.ensure_dirs(scoped=scoped, start=project_root)
     with store.install_lock(tool, version):
         # another process may have finished while we waited
         if _is_complete(provider, version, target):

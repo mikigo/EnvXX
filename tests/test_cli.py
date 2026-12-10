@@ -1170,7 +1170,258 @@ def test_global_flag_reaches_a_manage_command(monkeypatch):
     ]
 
 
-def test_init_is_gone():
-    from envxx.cli import main
+def test_init_creates_a_manifest(tmp_path, monkeypatch, capsys):
+    from envxx import cli, project
 
-    assert main(["init"]) != 0
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / ".python-version").write_text("3.11.9\n", encoding="utf-8")
+    monkeypatch.chdir(root)
+    fake = type(
+        "S",
+        (),
+        {
+            "sweep_stale": staticmethod(lambda: None),
+            "notice": staticmethod(lambda: None),
+        },
+    )
+    monkeypatch.setattr(cli, "_migrate_any_store", lambda: None)
+    monkeypatch.setattr(cli, "selfupdate", fake)
+
+    assert cli.main(["init"]) == 0
+    manifest = project.load_manifest(root)
+    assert manifest.runtimes == {"python": "3.11.9"}
+    assert not (root / ".envxx").exists()
+    assert not (root / "envxx.lock").exists()
+    assert "envxx sync" in capsys.readouterr().out
+def test_init_accepts_explicit_runtime_flags(tmp_path, monkeypatch):
+    from envxx import cli, project
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    monkeypatch.chdir(root)
+    fake = type(
+        "S",
+        (),
+        {
+            "sweep_stale": staticmethod(lambda: None),
+            "notice": staticmethod(lambda: None),
+        },
+    )
+    monkeypatch.setattr(cli, "_migrate_any_store", lambda: None)
+    monkeypatch.setattr(cli, "selfupdate", fake)
+
+    assert cli.main(["init", "--python", "3.11", "--node", "22"]) == 0
+    assert project.load_manifest(root).runtimes == {
+        "python": "3.11",
+        "node": "22",
+    }
+def test_init_refuses_to_overwrite_without_force(tmp_path, monkeypatch):
+    from envxx import cli, project
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    monkeypatch.chdir(root)
+    fake = type(
+        "S",
+        (),
+        {
+            "sweep_stale": staticmethod(lambda: None),
+            "notice": staticmethod(lambda: None),
+        },
+    )
+    monkeypatch.setattr(cli, "_migrate_any_store", lambda: None)
+    monkeypatch.setattr(cli, "selfupdate", fake)
+
+    assert cli.main(["init", "--python", "3.11"]) == 0
+    assert cli.main(["init", "--python", "3.12"]) == 1
+    assert cli.main(["init", "--force", "--python", "3.12"]) == 0
+    assert project.load_manifest(root).runtimes == {"python": "3.12"}
+def test_sync_command_wires_to_the_project(tmp_path, monkeypatch, capsys):
+    from envxx import cli
+
+    root = tmp_path / "proj"
+    root.mkdir()
+    monkeypatch.setattr(cli.project, "find_project", lambda: root)
+    monkeypatch.setattr(
+        cli.project,
+        "sync",
+        lambda root, *, locked=False, offline=False, update=False: {
+            "python": "3.11.18"
+        },
+    )
+    fake = type(
+        "S",
+        (),
+        {
+            "sweep_stale": staticmethod(lambda: None),
+            "notice": staticmethod(lambda: None),
+        },
+    )
+    monkeypatch.setattr(cli, "_migrate_any_store", lambda: None)
+    monkeypatch.setattr(cli, "selfupdate", fake)
+
+    assert cli.main(["sync"]) == 0
+    assert "python 3.11.18" in capsys.readouterr().out
+def test_status_command_returns_one_on_drift(tmp_path, monkeypatch, capsys):
+    from envxx import cli
+
+    root = tmp_path / "proj"
+    root.mkdir()
+    monkeypatch.setattr(cli.project, "find_project", lambda: root)
+    monkeypatch.setattr(
+        cli.project,
+        "load_manifest",
+        lambda root: cli.project.Manifest(
+            root=root,
+            name="proj",
+            runtimes={},
+            env={},
+            config={},
+            tasks={},
+        ),
+    )
+    monkeypatch.setattr(cli.deps, "status", lambda root, manifest, recorded: ([], True))
+    monkeypatch.setattr(
+        cli.project,
+        "status",
+        lambda root: (
+            [
+                {
+                    "tool": "python",
+                    "requested": "3.11",
+                    "locked": "3.11.18",
+                    "project": "-",
+                    "global": "-",
+                    "state": "not installed",
+                }
+            ],
+            False,
+        ),
+    )
+    fake = type(
+        "S",
+        (),
+        {
+            "sweep_stale": staticmethod(lambda: None),
+            "notice": staticmethod(lambda: None),
+        },
+    )
+    monkeypatch.setattr(cli, "_migrate_any_store", lambda: None)
+    monkeypatch.setattr(cli, "selfupdate", fake)
+
+    assert cli.main(["status"]) == 1
+    capsys.readouterr()
+    assert cli.main(["status", "--json"]) == 1
+    import json
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is False
+    assert payload["runtimes"][0]["state"] == "not installed"
+def test_exec_command_forwards_args_and_returns_the_status(tmp_path, monkeypatch):
+    from envxx import cli
+
+    root = tmp_path / "proj"
+    root.mkdir()
+    monkeypatch.setattr(cli.project, "find_project", lambda: root)
+    seen = []
+    monkeypatch.setattr(
+        cli.project,
+        "run_in_project",
+        lambda root, args, offline=False: seen.append(args) or 42,
+    )
+    fake = type(
+        "S",
+        (),
+        {
+            "sweep_stale": staticmethod(lambda: None),
+            "notice": staticmethod(lambda: None),
+        },
+    )
+    monkeypatch.setattr(cli, "_migrate_any_store", lambda: None)
+    monkeypatch.setattr(cli, "selfupdate", fake)
+
+    assert cli.main(["exec", "--", "echo", "hi"]) == 42
+    assert seen == [["echo", "hi"]]
+def test_task_command_lists_and_runs(tmp_path, monkeypatch, capsys):
+    from envxx import cli
+
+    root = tmp_path / "proj"
+    root.mkdir()
+    manifest = cli.project.Manifest(
+        root=root,
+        name="proj",
+        runtimes={"python": "3.11"},
+        env={},
+        config={},
+        tasks={"test": {"cmd": "pytest -q", "env": {}}},
+    )
+    monkeypatch.setattr(cli.project, "find_project", lambda: root)
+    monkeypatch.setattr(cli.project, "load_manifest", lambda root: manifest)
+    monkeypatch.setattr(cli.project, "run_task", lambda root, name, offline=False: 7)
+    fake = type(
+        "S",
+        (),
+        {
+            "sweep_stale": staticmethod(lambda: None),
+            "notice": staticmethod(lambda: None),
+        },
+    )
+    monkeypatch.setattr(cli, "_migrate_any_store", lambda: None)
+    monkeypatch.setattr(cli, "selfupdate", fake)
+
+    assert cli.main(["task"]) == 0
+    assert "pytest -q" in capsys.readouterr().out
+    assert cli.main(["task", "test"]) == 7
+def test_shell_command_returns_the_shell_status(tmp_path, monkeypatch):
+    from envxx import cli
+
+    root = tmp_path / "proj"
+    root.mkdir()
+    monkeypatch.setattr(cli.project, "find_project", lambda: root)
+    monkeypatch.setattr(cli.project, "run_shell", lambda root, offline=False: 9)
+    fake = type(
+        "S",
+        (),
+        {
+            "sweep_stale": staticmethod(lambda: None),
+            "notice": staticmethod(lambda: None),
+        },
+    )
+    monkeypatch.setattr(cli, "_migrate_any_store", lambda: None)
+    monkeypatch.setattr(cli, "selfupdate", fake)
+
+    assert cli.main(["shell"]) == 9
+def test_a_manifest_project_does_not_fall_back_to_a_global_runtime(
+    tmp_path, monkeypatch
+):
+    from envxx import install as installer
+    from envxx.cli import _ensure_installed
+    from envxx.platforms import Platform
+    from envxx.providers.python_provider import PythonProvider
+
+    work = tmp_path / "proj"
+    work.mkdir()
+    (work / "envxx.toml").write_text('[runtime]\npython = "3.11"\n', encoding="utf-8")
+    _store_with(tmp_path / "user" / store.PROJECT_DIR, "runtime", "python", "3.12.9")
+    monkeypatch.chdir(work)
+    monkeypatch.delenv(store.HOME_ENV, raising=False)
+    monkeypatch.setattr(store.Path, "home", classmethod(lambda cls: tmp_path / "user"))
+    monkeypatch.setattr(installer, "cached_versions", lambda provider: [])
+
+    provider = PythonProvider(Platform("windows", "x64"))
+    provider._versions = []
+    monkeypatch.setattr(provider, "resolve", lambda query: "3.11.18")
+    installed = []
+    monkeypatch.setattr(
+        installer,
+        "install",
+        lambda p, v, *, scope=None, update=False, quiet=False, project_root=None: (
+            installed.append((v, scope)) or work / ".envxx" / "runtime"
+        ),
+    )
+
+    # envxx.toml means this checkout is the environment; a global copy must
+    # not capture the run (or a pip install) that belongs to the project.
+    assert _ensure_installed(provider, "3.11") == ("3.11.18", "project")
+    assert installed == [("3.11.18", "project")]
