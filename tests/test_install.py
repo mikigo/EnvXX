@@ -91,6 +91,32 @@ def _install_with_fake(monkeypatch, provider, version="3.11.18"):
     return install(provider, version, quiet=True)
 
 
+def test_install_reuses_a_cached_python_archive(tmp_path, monkeypatch):
+    from envxx import http
+    from envxx.install import install
+    from envxx.platforms import Platform
+    from envxx.providers.python_provider import PythonProvider
+
+    monkeypatch.setenv(store.HOME_ENV, str(tmp_path / "home"))
+    store.ensure_dirs()
+    name = (
+        "cpython-3.10.22+20261009-x86_64-pc-windows-msvc-install_only.tar.gz"
+    )
+    (store.downloads_dir() / name).write_bytes(_fake_tarball_with("python.exe"))
+
+    def no_network(*args, **kwargs):
+        raise AssertionError("a cached install must not touch the network")
+
+    for attribute in ("get_text", "get_json", "get_checksum_text", "download"):
+        monkeypatch.setattr(http, attribute, no_network)
+
+    provider = PythonProvider(Platform("windows", "x64"))
+    target = install(provider, "3.10.22", scope="global", quiet=True)
+
+    assert (target / "python.exe").is_file()
+    assert target == store.global_home() / "runtime" / "python" / "3.10.22"
+
+
 def test_install_replaces_a_directory_that_has_no_entrypoint(monkeypatch):
     # an interrupted install leaves the version dir behind with nothing in it;
     # trusting the directory would make the broken state permanent

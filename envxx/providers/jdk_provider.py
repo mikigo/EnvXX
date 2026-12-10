@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import re
+from collections.abc import Iterable
+
 from ..errors import NetworkError, VersionNotFound
 from .base import VersionedProvider, latest_per_line
 from .spec import Asset, EntryPoint, InstallPlan, ToolSpec, VersionInfo
@@ -42,6 +45,13 @@ _MIN_MAJOR = 17
 
 # used when the availability probe fails, so 'install' still works offline-ish
 _FALLBACK_MAJORS = (21, 25)
+
+# A cached Temurin archive: the version Adoptium reports (21.0.5) and the build
+# number are both in the name, so 'plan' does not need the API to install it.
+_JDK_CACHE_RE = re.compile(
+    r"^OpenJDK\d+U-jdk_(?P<arch>x64|aarch64)_(?P<os>windows|linux|mac)_hotspot_"
+    r"(?P<version>\d+(?:\.\d+)*)_(?P<build>\d+)\.(?P<ext>zip|tar\.gz)$"
+)
 
 
 class JdkProvider(VersionedProvider):
@@ -148,6 +158,34 @@ class JdkProvider(VersionedProvider):
                 size=package.get("size"),
             ),
         )
+
+    def cached_plans(self, names: Iterable[str]) -> dict[str, InstallPlan]:
+        """Temurin archives whose version and platform are in the filename."""
+        os_name, arch = self._os_arch()
+        result: dict[str, InstallPlan] = {}
+        builds: dict[str, int] = {}
+        for name in names:
+            match = _JDK_CACHE_RE.match(name)
+            if not match:
+                continue
+            if match.group("os") != os_name or match.group("arch") != arch:
+                continue
+            version = match.group("version")
+            build = int(match.group("build"))
+            # a version can be republished with a higher build; prefer it
+            if version in result and build <= builds[version]:
+                continue
+            ext = match.group("ext")
+            result[version] = InstallPlan(
+                version=version,
+                asset=Asset(
+                    url="",
+                    filename=name,
+                    format="zip" if ext == "zip" else "tar.gz",
+                ),
+            )
+            builds[version] = build
+        return result
 
     def entrypoint_candidates(
         self, name: str, version: str | None = None

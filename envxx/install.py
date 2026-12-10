@@ -11,7 +11,7 @@ from rich.console import Console
 from . import archive, http, store
 from .errors import InstallError
 from .providers import Provider
-from .providers.spec import Asset
+from .providers.spec import Asset, InstallPlan
 
 console = Console(stderr=True)
 
@@ -53,12 +53,38 @@ def _cache_name(version: str, filename: str) -> str:
     return f"{version}-{filename}"
 
 
+def _download_names() -> set[str]:
+    """Files currently in downloads/, or nothing when it does not exist yet."""
+    folder = store.downloads_dir()
+    try:
+        return {entry.name for entry in folder.iterdir() if entry.is_file()}
+    except OSError:
+        return set()
+
+
+def cached_versions(provider: Provider) -> list[str]:
+    """Versions whose complete archive set already sits in downloads/."""
+    return list(provider.cached_plans(_download_names()))
+
+
+def _cached_plan(
+    provider: Provider, version: str, names: set[str]
+) -> InstallPlan | None:
+    """A plan for `version` if every file it needs is already downloaded."""
+    plan = provider.cached_plans(names).get(version)
+    if plan is None:
+        return None
+    needed = {_cache_name(version, asset.filename) for asset in plan.all_assets()}
+    return plan if needed <= names else None
+
+
 def install(
     provider: Provider,
     version: str,
     *,
     quiet: bool = False,
     scope: str | None = None,
+    update: bool = False,
 ) -> Path:
     """Install a version and return its directory. No-op if already present.
 
@@ -66,6 +92,11 @@ def install(
     kind of tool: a runtime installs into the project (creating its store when
     there is none), an application always into the global store. Deciding it
     here as well as in the CLI keeps a provider caller honest.
+
+    'update' ignores archives already in downloads/ and asks the provider's
+    catalogue for the plan. Without it, a complete cached archive is installed
+    directly, so repeating a version works with no metadata request and no
+    second download.
 
     A version directory only counts as installed when its entrypoints are
     actually there. An interrupted download, a full disk or a deleted file
@@ -83,7 +114,12 @@ def install(
         # it beats failing a command whose intent is unambiguous
         scope = "global"
     scoped = scope == "project" and not os.environ.get(store.HOME_ENV)
-    plan = provider.plan(version)
+
+    names = _download_names()
+    plan = None if update else _cached_plan(provider, version, names)
+    from_cache = plan is not None
+    if plan is None:
+        plan = provider.plan(version)
 
     # An installer is fetched, never unpacked or run: the user double-clicks
     # it. Everything below this point assumes a portable tree, so this case
@@ -129,7 +165,14 @@ def install(
         downloads: list[Path] = []
         for item in parts:
             dest = store.downloads_dir() / _cache_name(version, item.filename)
-            expected = _expected_sha256(item, provider.spec.checksum)
+            # A cache hit has already been verified when it was downloaded;
+            # asking for the sidecar now would put the network back in the
+            # path this option exists to avoid.
+            expected = (
+                item.sha256
+                if from_cache
+                else _expected_sha256(item, provider.spec.checksum)
+            )
             if dest.is_file() and expected and http.sha256_file(dest) != expected.lower():
                 dest.unlink()
             if not dest.is_file():

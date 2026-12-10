@@ -48,6 +48,7 @@ envxx <tool> search            # 远端有哪些版本
 envxx <tool> search --all      # 完整历史（默认按版本线折叠）
 envxx <tool> list              # 本地已下载
 envxx <tool> install 3.11.9    # 只下载不运行
+envxx <tool> install -U        # 忽略本地缓存，重新查询最新版
 envxx <tool> where             # 入口的绝对路径
 envxx <tool> update            # 升到最新（应用类）
 envxx <tool> uninstall 3.11.18 # 应用类可简写 rm
@@ -66,6 +67,8 @@ envxx python3.12 list          # 版本无意义，等同 envxx python list
 ```
 
 `list` 和 `search` 覆盖所有版本，所以选择器里的版本会被丢掉。
+
+`install` 和第一次运行会先用 `downloads/` 里已下好的包：运行时归档名带版本，命中就不再请求版本列表、也不再下载。`-U` / `--update` 是唯一的绕过方式，用于检查并安装远端更新的补丁。
 
 ### 换入口
 

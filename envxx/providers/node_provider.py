@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import re
+from collections.abc import Iterable
+
 from ..errors import NetworkError
 from ..versions import version_key
 from .base import VersionedProvider, latest_per_line
@@ -82,6 +85,19 @@ class NodeProvider(VersionedProvider):
                 sha256_filename=name,
             ),
         )
+
+    def cached_plans(self, names: Iterable[str]) -> dict[str, InstallPlan]:
+        """Node archives carry the version and the platform in the filename."""
+        suffix = f"-{self.platform.node_asset_os}{self.platform.node_archive_ext}"
+        result: dict[str, InstallPlan] = {}
+        for name in names:
+            if not name.startswith("node-v") or not name.endswith(suffix):
+                continue
+            version = name[len("node-v") : -len(suffix)]
+            if not re.fullmatch(r"\d+(?:\.\d+)+", version):
+                continue
+            result[version] = self.plan(version)
+        return result
 
     def entrypoint_candidates(
         self, name: str, version: str | None = None

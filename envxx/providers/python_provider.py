@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Iterable
 from urllib.parse import unquote
 
 from ..errors import NetworkError, VersionNotFound
@@ -47,6 +48,16 @@ _VARIANT_ORDER = (
 )
 
 _PRERELEASE_RE = re.compile(r"[a-z]")
+
+# A python-build-standalone archive already in downloads/: version, build date
+# and variant are all in the name, so the 20 MB index is not needed to install
+# it again.
+_PY_CACHE_RE = re.compile(
+    r"^cpython-(?P<version>\d+\.\d+\.\d+(?:[a-z]+\d+)?)"
+    r"(?:\+\d+)?-.*-"
+    r"(?P<variant>install_only(?:_stripped)?|shared\+install_only(?:_stripped)?)"
+    r"\.tar\.gz$"
+)
 
 
 def _variant_rank(variant: str) -> int:
@@ -147,6 +158,39 @@ class PythonProvider(VersionedProvider):
                 sha256=artifact.get("sha256"),
             ),
         )
+
+    def cached_plans(self, names: Iterable[str]) -> dict[str, InstallPlan]:
+        """Python archives whose version and platform are in the filename."""
+        result: dict[str, InstallPlan] = {}
+        ranks: dict[str, int] = {}
+        triple = self.platform.python_triples[0]
+        for name in names:
+            match = _PY_CACHE_RE.match(name)
+            if not match or f"-{triple}-" not in name:
+                continue
+            if "-freethreaded-" in name:
+                continue
+            version = match.group("version")
+            rank = _variant_rank(match.group("variant"))
+            # several builds of one version may be cached; keep the variant
+            # plan() would have chosen
+            if version in result and rank >= ranks[version]:
+                continue
+            build = ""
+            if "+" in name:
+                build = name.split("+", 1)[1].split("-", 1)[0]
+            url = (
+                "https://github.com/astral-sh/python-build-standalone/"
+                f"releases/download/{build}/{name}"
+                if build
+                else ""
+            )
+            result[version] = InstallPlan(
+                version=version,
+                asset=Asset(url=url, filename=name, format="tar.gz"),
+            )
+            ranks[version] = rank
+        return result
 
     def entrypoint_candidates(
         self, name: str, version: str | None = None

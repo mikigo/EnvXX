@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import re
+from collections.abc import Iterable
+
 from ..errors import NetworkError, VersionNotFound
 from .base import VersionedProvider, latest_per_line
 from .spec import Asset, EntryPoint, InstallPlan, ToolSpec, VersionInfo
@@ -110,6 +113,31 @@ class GoProvider(VersionedProvider):
                 size=entry.get("size"),
             ),
         )
+
+    def cached_plans(self, names: Iterable[str]) -> dict[str, InstallPlan]:
+        """Go archives are named go<version>.<os>-<arch>.<ext>."""
+        os_name, arch = _GO_PLATFORMS[(self.platform.os, self.platform.arch)]
+        suffix = f".{os_name}-{arch}"
+        result: dict[str, InstallPlan] = {}
+        for name in names:
+            if not name.startswith("go"):
+                continue
+            for ext in (".zip", ".tar.gz"):
+                if not name.endswith(suffix + ext):
+                    continue
+                version = name[len("go") : -len(suffix + ext)]
+                if not re.fullmatch(r"\d+(?:\.\d+)+(?:[a-z]+\d+)?", version):
+                    continue
+                result[version] = InstallPlan(
+                    version=version,
+                    asset=Asset(
+                        url=f"{_DL}/{name}",
+                        filename=name,
+                        format=ext.lstrip("."),
+                    ),
+                )
+                break
+        return result
 
     def entrypoint_candidates(
         self, name: str, version: str | None = None

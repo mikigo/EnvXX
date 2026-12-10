@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 
 from ..errors import NetworkError, VersionNotFound
 from ..versions import version_key
@@ -183,3 +184,35 @@ class RustProvider(VersionedProvider):
             components=_components(triple),
             strip_top=False,
         )
+
+    def cached_plans(self, names: Iterable[str]) -> dict[str, InstallPlan]:
+        """A component set is only reusable when every part is already here.
+
+        The bundle is one archive, but install fetches six component tarballs;
+        a cache holding only rustc cannot produce a working toolchain, so the
+        version is offered only when all of them are present.
+        """
+        triple, _ = self._host()
+        available = set(names)
+        versions: set[str] = set()
+        pattern = re.compile(
+            r"(?:rustc|cargo|rust-std|rustfmt|clippy|rust-mingw)-"
+            r"(?P<version>\d+\.\d+\.\d+)-" + re.escape(triple) + r"\.tar\.xz"
+        )
+        for name in available:
+            match = pattern.fullmatch(name)
+            if match:
+                versions.add(match.group("version"))
+
+        result: dict[str, InstallPlan] = {}
+        for version in versions:
+            try:
+                plan = self.plan(version)
+            except VersionNotFound:
+                # a cache copied from an older host can predate this platform's
+                # first build; it is simply not installable here
+                continue
+            needed = {asset.filename for asset in plan.all_assets()}
+            if needed <= available:
+                result[version] = plan
+        return result

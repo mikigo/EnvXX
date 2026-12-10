@@ -409,3 +409,34 @@ def test_rust_is_registered_as_a_runtime():
     assert isinstance(
         provider_for("rust", Platform("windows", "x64")), RustProvider
     )
+
+
+def test_runtimes_recover_cached_versions_from_archive_names(win):
+    from envxx.providers.node_provider import NodeProvider
+    from envxx.providers.python_provider import PythonProvider
+
+    rust = [
+        f"{part}-1.100.1-x86_64-pc-windows-gnu.tar.xz"
+        for part in (
+            "rustc", "cargo", "rust-std", "rustfmt", "clippy", "rust-mingw",
+        )
+    ]
+    names = {
+        "cpython-3.10.22+20261009-x86_64-pc-windows-msvc-install_only.tar.gz",
+        "node-v22.14.0-win-x64.zip",
+        # another platform's archive must not be offered here
+        "node-v22.15.0-linux-x64.tar.gz",
+        "go1.27.4.windows-amd64.zip",
+        "OpenJDK21U-jdk_x64_windows_hotspot_21.0.5_9.zip",
+        *rust,
+    }
+
+    assert set(PythonProvider(win).cached_plans(names)) == {"3.10.22"}
+    assert set(NodeProvider(win).cached_plans(names)) == {"22.14.0"}
+    assert set(GoProvider(win).cached_plans(names)) == {"1.27.4"}
+    assert set(JdkProvider(win).cached_plans(names)) == {"21.0.5"}
+    assert set(RustProvider(win).cached_plans(names)) == {"1.100.1"}
+
+    # a partial Rust set is not installable offline
+    partial = {"rustc-1.100.1-x86_64-pc-windows-gnu.tar.xz"}
+    assert RustProvider(win).cached_plans(partial) == {}

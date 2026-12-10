@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 from abc import ABC, abstractmethod
+from collections.abc import Iterable
 from pathlib import Path
 
 from ..platforms import Platform
@@ -73,6 +74,18 @@ class Provider(ABC):
     @abstractmethod
     def plan(self, version: str) -> InstallPlan:
         """Asset + install details for an exact version."""
+
+    def cached_plans(self, names: Iterable[str]) -> dict[str, InstallPlan]:
+        """Install plans recoverable from downloads/ names, keyed by version.
+
+        A download already on disk makes the remote catalogue unnecessary: the
+        filename carries the version and the platform, so an install can go
+        straight from the archive. Providers that can prove a file belongs to
+        this platform override this and return a plan only when every part the
+        plan needs is present. The default returns nothing, so tools whose
+        names cannot be trusted keep resolving remotely.
+        """
+        return {}
 
     # -- entrypoints -----------------------------------------------------
     def entrypoint_candidates(self, name: str, version: str | None = None) -> list[str]:

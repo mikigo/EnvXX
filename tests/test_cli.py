@@ -925,11 +925,12 @@ def test_install_defaults_to_the_project(tmp_path, monkeypatch):
 
     seen: list[str] = []
 
-    def fake_install(provider, version, *, quiet=False, scope=None):
+    def fake_install(provider, version, *, quiet=False, scope=None, update=False):
         seen.append(scope)
         return store.install_root("runtime", scope == "project") / "runtime" / "x"
 
     monkeypatch.setattr(installer, "install", fake_install)
+    monkeypatch.setattr(installer, "cached_versions", lambda provider: [])
     monkeypatch.setattr("envxx.cli._provider", lambda spec: type(
         "P", (), {"spec": spec, "resolve": lambda self, q: "3.12.9"}
     )())
@@ -941,6 +942,111 @@ def test_install_defaults_to_the_project(tmp_path, monkeypatch):
 
     assert main(["python", "install", "3.12", "-g"]) == 0
     assert seen == ["project", "global"]
+
+
+def test_run_installs_a_cached_archive_without_the_catalogue(tmp_path, monkeypatch):
+    from envxx import install as installer
+    from envxx.cli import _ensure_installed
+    from envxx.platforms import Platform
+    from envxx.providers.python_provider import PythonProvider
+
+    home = tmp_path / "home"
+    monkeypatch.setenv(store.HOME_ENV, str(home))
+    downloads = home / "downloads"
+    downloads.mkdir(parents=True)
+    (downloads / (
+        "cpython-3.10.22+20261009-x86_64-pc-windows-msvc-install_only.tar.gz"
+    )).write_bytes(b"cached")
+
+    provider = PythonProvider(Platform("windows", "x64"))
+
+    def no_catalogue():
+        raise AssertionError("the catalogue must not be queried")
+
+    monkeypatch.setattr(provider, "search", no_catalogue)
+    calls = []
+    monkeypatch.setattr(
+        installer,
+        "install",
+        lambda p, v, *, scope=None, update=False, quiet=False:
+            calls.append((v, scope, update)) or home / "runtime",
+    )
+
+    assert _ensure_installed(provider, "3.10") == ("3.10.22", "project")
+    assert calls == [("3.10.22", "project", False)]
+
+
+def test_install_update_looks_past_a_cached_version(tmp_path, monkeypatch):
+    from envxx import cli
+    from envxx import install as installer
+
+    calls = []
+    fake = type("S", (), {
+        "sweep_stale": staticmethod(lambda: None),
+        "notice": staticmethod(lambda: None),
+    })
+    monkeypatch.setattr(cli, "_migrate_any_store", lambda: None)
+    monkeypatch.setattr(cli, "selfupdate", fake)
+
+    class Provider:
+        def __init__(self, spec):
+            self.spec = spec
+
+        def cached_plans(self, names):
+            return {"3.10.22": object()}
+
+        def resolve(self, query):
+            return "3.10.30"
+
+    monkeypatch.setattr(cli, "_provider", lambda spec: Provider(spec))
+    monkeypatch.setattr(
+        installer,
+        "install",
+        lambda p, v, *, scope=None, update=False, quiet=False:
+            calls.append((v, update)) or tmp_path,
+    )
+
+    assert cli.main(["python", "install", "3.10"]) == 0
+    assert cli.main(["python", "install", "3.10", "-U"]) == 0
+    assert calls == [("3.10.22", False), ("3.10.30", True)]
+
+    # an installed version outranks the cache, which outranks the catalogue
+    (tmp_path / "home" / "runtime" / "python" / "3.10.30").mkdir(parents=True)
+    assert cli.main(["python", "install", "3.10"]) == 0
+    assert calls[-1] == ("3.10.30", False)
+
+
+def test_app_install_with_no_version_still_asks_for_the_latest(monkeypatch):
+    from envxx import cli
+    from envxx import install as installer
+
+    calls = []
+    fake = type("S", (), {
+        "sweep_stale": staticmethod(lambda: None),
+        "notice": staticmethod(lambda: None),
+    })
+    monkeypatch.setattr(cli, "_migrate_any_store", lambda: None)
+    monkeypatch.setattr(cli, "selfupdate", fake)
+
+    class Provider:
+        def __init__(self, spec):
+            self.spec = spec
+
+        def resolve(self, query):
+            return "2.6.0"
+
+    monkeypatch.setattr(cli, "_provider", lambda spec: Provider(spec))
+    monkeypatch.setattr(
+        installer,
+        "install",
+        lambda p, v, *, scope=None, update=False, quiet=False:
+            calls.append((v, update)) or Path("."),
+    )
+
+    # applications are single-version: 'install' without a version means the
+    # newest release, not whatever happens to be installed
+    assert cli.main(["opencode", "install"]) == 0
+    assert calls == [("2.6.0", False)]
 
 
 def test_run_prefers_the_project_copy_then_the_global_one(tmp_path, monkeypatch):

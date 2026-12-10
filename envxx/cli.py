@@ -196,6 +196,19 @@ def _ensure_installed(
     if match:
         return match, "global"
 
+    # Nothing installed: a complete archive already in downloads/ is enough.
+    # Resolving the catalogue here would pick a newer patch and fetch it,
+    # which is exactly the download the cache was meant to avoid.
+    cached = installer.cached_versions(provider)
+    match = (
+        best_match(cached, query)
+        if query
+        else (max(cached, key=version_key) if cached else None)
+    )
+    if match:
+        installer.install(provider, match, scope=scope)
+        return match, scope
+
     version = provider.resolve(query)
     installer.install(provider, version, scope=scope)
     return version, scope
@@ -477,6 +490,12 @@ def _add_tool_commands(group: typer.Typer, spec: ToolSpec) -> None:
             help="e.g. 3.11, 3.11.9, 22" + (", defaults to latest" if spec.kind == "app" else ""),
         ),
         force: bool = typer.Option(False, "--force", help="reinstall if present"),
+        update: bool = typer.Option(
+            False,
+            "--update",
+            "-U",
+            help="ask the catalogue for the newest version instead of installing a cached one",
+        ),
         global_: bool = typer.Option(
             False,
             "--global",
@@ -495,13 +514,35 @@ def _add_tool_commands(group: typer.Typer, spec: ToolSpec) -> None:
         application has no project form, so it always goes to ~/.envxx.
         """
         provider = _provider(spec)
-        resolved = provider.resolve(version)
         scope = _scope(spec, global_)
+        root = store.store_for(spec.kind, scope)
+        resolved = None
+        if not update and spec.kind == "runtime":
+            # Prefer what is already installed, then a complete archive in
+            # downloads/. Both keep a repeat install offline; -U is the
+            # explicit request to look at the published catalogue instead.
+            # Applications keep asking the catalogue: their 'install' with no
+            # version means 'the latest', not 'whatever is here'.
+            installed = store.versions_in(root, spec.name, spec.kind)
+            resolved = (
+                best_match(installed, version)
+                if version
+                else (max(installed, key=version_key) if installed else None)
+            )
+            if resolved is None:
+                cached = installer.cached_versions(provider)
+                resolved = (
+                    best_match(cached, version)
+                    if version
+                    else (max(cached, key=version_key) if cached else None)
+                )
+        if resolved is None:
+            resolved = provider.resolve(version)
         if force and store.is_installed_at(spec.name, resolved, spec.kind, scope):
             store.remove_path(
                 store.version_dir(spec.name, resolved, kind=spec.kind, scope=scope)
             )
-        installer.install(provider, resolved, scope=scope)
+        installer.install(provider, resolved, scope=scope, update=update)
 
     # apps get an 'rm' shorthand below; listing both with the same description
     # is just noise, so keep 'uninstall' working but out of the help
