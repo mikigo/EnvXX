@@ -68,7 +68,8 @@ _HOSTS: dict[tuple[str, str], tuple[str, tuple[int, ...]]] = {
 # plus rust-analyzer add ~280 MB; none of it is needed to compile, and a
 # runtime that unpacks a gigabyte to run 'rustc --version' would be absurd.
 # rustc carries rustdoc, and cargo carries the shell completion, so the entry
-# points come from three components plus the two linters.
+# points come from three components plus the two linters. rust-src is added
+# for editor support rather than for the command line (see _components).
 _FORMATTERS = ("rustfmt-preview", "clippy-preview")
 
 
@@ -79,23 +80,42 @@ def _components(triple: str) -> tuple[str, ...]:
     host itself here. rust-mingw only exists on the Windows GNU hosts and
     holds the linker rustc calls, so leaving it out would produce a toolchain
     that cannot produce an executable.
+
+    rust-src is the standard library's source, and it lands at
+    <root>/lib/rustlib/src/rust -- the sysroot layout rust-analyzer reads to
+    answer 'can't load standard library from sysroot'. It is 5.7 MB packed
+    (~70 MB unpacked) and host independent, unlike rustc-<version>-src.tar.xz,
+    the whole-compiler source tarball (263 MB) a manual portable install
+    would copy in instead.
     """
     names = ["rustc", "cargo", f"rust-std-{triple}"]
     if triple.endswith("pc-windows-gnu"):
         names.append("rust-mingw")
     names.extend(_FORMATTERS)
+    names.append("rust-src")
     return tuple(names)
 
 
-# Component name (as the directory inside the tarball) -> the name it is
-# published under. Most are their own file; the two previews drop the suffix.
-def _tar_names(triple: str) -> tuple[tuple[str, str], ...]:
-    """(file prefix, component directory) for each tarball to fetch."""
-    names = [("rustc", "rustc"), ("cargo", "cargo"), ("rust-std", f"rust-std-{triple}")]
+# (tarball filename, component directory). Most components are published as
+# '<name>-<version>-<host>.tar.xz' and unpack to a directory of the plain
+# name; the two previews drop the suffix from the directory.
+def _tar_names(version: str, triple: str) -> tuple[tuple[str, str], ...]:
+    """(tarball filename, component directory) for each file to fetch.
+
+    Every file but rust-src carries the host triple in its name. rust-src is
+    the same archive for every platform because the library source does not
+    depend on the target the toolchain was built for.
+    """
+    names = [
+        (f"rustc-{version}-{triple}.tar.xz", "rustc"),
+        (f"cargo-{version}-{triple}.tar.xz", "cargo"),
+        (f"rust-std-{version}-{triple}.tar.xz", f"rust-std-{triple}"),
+    ]
     if triple.endswith("pc-windows-gnu"):
-        names.append(("rust-mingw", "rust-mingw"))
-    names.append(("rustfmt", "rustfmt-preview"))
-    names.append(("clippy", "clippy-preview"))
+        names.append((f"rust-mingw-{version}-{triple}.tar.xz", "rust-mingw"))
+    names.append((f"rustfmt-{version}-{triple}.tar.xz", "rustfmt-preview"))
+    names.append((f"clippy-{version}-{triple}.tar.xz", "clippy-preview"))
+    names.append((f"rust-src-{version}.tar.xz", "rust-src"))
     return tuple(names)
 
 
@@ -106,6 +126,17 @@ class RustProvider(VersionedProvider):
 
     def _host(self) -> tuple[str, tuple[int, ...]]:
         return _HOSTS[(self.platform.os, self.platform.arch)]
+
+    def required_layout(self, version: str) -> list[tuple[str, list[str]]]:
+        """'rustc --version' works without rust-src; rust-analyzer does not.
+
+        A version directory installed before rust-src joined the component set
+        has no lib/rustlib/src, and checking only the launcher would leave it
+        that way. One directory is enough to prove the component merged: the
+        library tree inside it was named src/ before 1.38 and library/ after,
+        but the parent has held the rust-analyzer entry point throughout.
+        """
+        return [("standard library source", ["lib/rustlib/src/rust"])]
 
     # -- catalogue -------------------------------------------------------
     def _fetch_versions(self) -> list[VersionInfo]:
@@ -161,21 +192,20 @@ class RustProvider(VersionedProvider):
 
         The bundle is ~290 MB and carries rust-docs and the llvm tooling that
         this tool does not install; the components it does install add up to
-        ~151 MB, and they are fetched over several connections besides.
+        ~157 MB, and they are fetched over several connections besides.
         Each component tarball has the same <name>-<version>-<host>/<component>/
         layout as the bundle, so the extractor merges them the same way.
         """
         triple = self._check_floor(version)
-        stem = f"{{name}}-{version}-{triple}.tar.xz"
         assets = tuple(
             Asset(
-                url=f"{_DIST}/{stem.format(name=name)}",
-                filename=stem.format(name=name),
+                url=f"{_DIST}/{filename}",
+                filename=filename,
                 format="tar.xz",
                 # every component publishes its own digest beside the tarball
-                sha256_url=f"{_DIST}/{stem.format(name=name)}.sha256",
+                sha256_url=f"{_DIST}/{filename}.sha256",
             )
-            for name, _ in _tar_names(triple)
+            for filename, _ in _tar_names(version, triple)
         )
         return InstallPlan(
             version=version,
@@ -188,9 +218,12 @@ class RustProvider(VersionedProvider):
     def cached_plans(self, names: Iterable[str]) -> dict[str, InstallPlan]:
         """A component set is only reusable when every part is already here.
 
-        The bundle is one archive, but install fetches six component tarballs;
-        a cache holding only rustc cannot produce a working toolchain, so the
-        version is offered only when all of them are present.
+        The bundle is one archive, but install fetches seven component
+        tarballs; a cache holding only rustc cannot produce a working
+        toolchain, so the version is offered only when all of them are
+        present. rust-src has no host triple in its name, so it is matched
+        separately; a cache predating rust-src simply misses and is installed
+        from the catalogue, which downloads the one missing file.
         """
         triple, _ = self._host()
         available = set(names)
@@ -199,8 +232,9 @@ class RustProvider(VersionedProvider):
             r"(?:rustc|cargo|rust-std|rustfmt|clippy|rust-mingw)-"
             r"(?P<version>\d+\.\d+\.\d+)-" + re.escape(triple) + r"\.tar\.xz"
         )
+        src_pattern = re.compile(r"rust-src-(?P<version>\d+\.\d+\.\d+)\.tar\.xz")
         for name in available:
-            match = pattern.fullmatch(name)
+            match = pattern.fullmatch(name) or src_pattern.fullmatch(name)
             if match:
                 versions.add(match.group("version"))
 

@@ -36,7 +36,7 @@ def test_cached_downloads_do_not_collide(tmp_path, monkeypatch):
 
 
 # -- incomplete installs -----------------------------------------------------
-def _fake_tarball_with(entry: str) -> bytes:
+def _fake_tarball_with(entry: str, wrapper: str = "python-3.11.18") -> bytes:
     """A .tar.gz holding one file at the wrapper directory's given path."""
     import io
     import tarfile
@@ -44,7 +44,7 @@ def _fake_tarball_with(entry: str) -> bytes:
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tar:
         payload = b"binary"
-        info = tarfile.TarInfo(f"python-3.11.18/{entry}")
+        info = tarfile.TarInfo(f"{wrapper}/{entry}")
         info.size = len(payload)
         tar.addfile(info, io.BytesIO(payload))
     return buf.getvalue()
@@ -152,6 +152,30 @@ def test_install_replaces_a_directory_whose_entrypoint_is_missing(monkeypatch):
     assert (result / "python.exe").is_file()
 
 
+def test_install_replaces_a_directory_missing_a_required_layout(monkeypatch):
+    # Rust's launcher works without the stdlib source, so the entrypoint
+    # check alone would call a pre-rust-src toolchain complete and never
+    # fetch the component rust-analyzer needs
+    from envxx.errors import InstallError
+    from envxx.install import _verify_entrypoints
+    from envxx.platforms import Platform
+    from envxx.providers.rust_provider import RustProvider
+
+    provider = RustProvider(Platform("windows", "x64"))
+    staging = store.version_dir("rust", "1.91.0", kind="runtime")
+    (staging / "bin").mkdir(parents=True)
+    (staging / "bin" / "rustc.exe").write_bytes(b"exe")
+    (staging / "lib" / "rustlib" / "x86_64-pc-windows-gnu").mkdir(parents=True)
+
+    import pytest
+
+    with pytest.raises(InstallError, match="standard library source"):
+        _verify_entrypoints(provider, "1.91.0", staging)
+
+    (staging / "lib" / "rustlib" / "src" / "rust" / "library").mkdir(parents=True)
+    _verify_entrypoints(provider, "1.91.0", staging)
+
+
 def test_remove_version_clears_read_only_files(tmp_path, monkeypatch):
     # Windows keeps extracted archives' mode bits; rmtree used to swallow the
     # permission error and leave the directory in place
@@ -198,3 +222,59 @@ def test_an_installer_download_keeps_the_original_file_name(tmp_path, monkeypatc
     assert path.name == "Git-2.56.1-64-bit.exe"
     # the mirror indexes this release by its display name
     assert seen["ref"] == "Git for Windows v2.56.1.windows.1"
+
+
+# -- replacing a toolchain a program is still using --------------------------
+def test_install_replaces_a_directory_a_program_holds_open(monkeypatch):
+    """An editor's rust-analyzer keeps rustc's DLLs mapped while the user
+    reinstalls the toolchain; deleting the tree fails, renaming it does not."""
+    from pathlib import Path
+
+    from envxx import http
+    from envxx import install as installer
+    from envxx.platforms import Platform
+    from envxx.providers.rust_provider import RustProvider
+
+    provider = RustProvider(Platform("windows", "x64"))
+    root = store.version_dir("rust", "1.100.1", kind="runtime")
+    (root / "bin").mkdir(parents=True)
+    (root / "bin" / "libgcc_s_seh-1.dll").write_bytes(b"dll")
+
+    def locked(path):
+        raise PermissionError("in use")
+
+    monkeypatch.setattr(store, "_rmtree", locked)
+    monkeypatch.setattr(installer, "_activate", lambda *a, **k: False)
+
+    config = provider._host()[0]
+    files = {
+        f"{part}-1.100.1-{config}.tar.xz": (part, config)
+        for part in ("rustc", "cargo", "rust-std", "rustfmt", "clippy", "rust-mingw")
+    }
+    files["rust-src-1.100.1.tar.xz"] = ("rust-src", None)
+
+    def fake_download(url, dest, expected=None, show_progress=True, resume=True, ref=None):
+        name = Path(url).name
+        component, triple = files[name]
+        payload = _fake_tarball_with(
+            "lib/rustlib/src/rust/library" if component == "rust-src" else "bin/rustc.exe",
+            # every tarball keeps the <name>-<version>-<host>/<component>/ shape
+            wrapper=f"{component}-1.100.1" + (f"-{triple}" if triple else "")
+            + f"/{component}",
+        )
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(payload)
+        return dest
+
+    monkeypatch.setattr(http, "download", fake_download)
+    # the sidecar digest is fetched from the network; this test is about the
+    # directory swap, not checksums
+    monkeypatch.setattr(installer, "_expected_sha256", lambda *a, **k: None)
+
+    result = installer.install(provider, "1.100.1", quiet=True)
+
+    assert result == root
+    assert (root / "bin" / "rustc.exe").is_file()
+    # the old tree is parked, not lost, until the next start sweeps it
+    parked = root.parent / "1.100.1.retired"
+    assert parked.is_dir()

@@ -1182,7 +1182,7 @@ def test_uninstall_switches_to_the_remaining_version(monkeypatch, capsys):
         lambda spec, version, quiet=False: switched.append(version),
     )
     removed = []
-    monkeypatch.setattr("envxx.store.remove_path", lambda path: removed.append(path))
+    monkeypatch.setattr("envxx.store.retire_path", lambda path: removed.append(path))
 
     assert main(["python", "uninstall", "3.11", "-y"]) == 0
     assert removed
@@ -1206,6 +1206,48 @@ def test_uninstall_of_the_last_version_clears_path(monkeypatch):
 
     assert main(["python", "uninstall", "3.11", "-y"]) == 0
     assert deactivated == [store.tool_dir("python", kind="runtime")]
+
+
+def test_uninstall_parks_a_version_a_program_is_using(monkeypatch, capsys):
+    """An editor's rust-analyzer can hold a toolchain's DLLs; deleting fails.
+
+    The uninstall still completes: the directory is parked and the next start
+    clears it, which is what install already does for the same reason.
+    """
+    from envxx.cli import main
+
+    monkeypatch.setattr(
+        "envxx.cli.store.installed_versions",
+        lambda name, kind="app": ["1.100.1"],
+    )
+    monkeypatch.setattr("envxx.cli._active_version", lambda spec: None)
+    monkeypatch.setattr(
+        "envxx.store.retire_path",
+        lambda path: path.with_name(path.name + ".retired"),
+    )
+
+    assert main(["rust", "uninstall", "1.100.1", "-y"]) == 0
+    printed = capsys.readouterr()
+    assert "removed rust 1.100.1" in printed.out
+    assert "still in use" in printed.err
+
+
+def test_uninstall_reports_a_directory_it_cannot_move(monkeypatch, capsys):
+    from envxx.cli import main
+
+    monkeypatch.setattr(
+        "envxx.cli.store.installed_versions",
+        lambda name, kind="app": ["1.100.1"],
+    )
+    monkeypatch.setattr("envxx.cli._active_version", lambda spec: None)
+
+    def blocked(path):
+        raise PermissionError("locked")
+
+    monkeypatch.setattr("envxx.store.retire_path", blocked)
+
+    assert main(["rust", "uninstall", "1.100.1", "-y"]) == 1
+    assert "cannot remove" in capsys.readouterr().err
 
 
 # -- installers --------------------------------------------------------------

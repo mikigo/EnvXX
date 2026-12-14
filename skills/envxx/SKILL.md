@@ -114,7 +114,7 @@ envxx python3.11 black .
 
 Python 的版本目录来自 Astral 的官方索引，覆盖 3.8 到 3.16 的全部构建，所以 `envxx python3.8 ...` 这类老版本也能直接装。索引 20MB、缓存一天，第一次查询会慢一些。
 
-Rust 装的是官方**独立安装包**（不是 rustup）：`rust1.91` 直接给你 `rustc`、`cargo`、`rustdoc`、`rustfmt`、`cargo-fmt`、`clippy`。Windows x64 用 GNU 目标，自带 mingw 链接器，不用先装 Visual Studio；Windows arm64 只能 MSVC，需要本机有 VS C++ 工具链。x64 和 Linux arm64 最早能装到 1.19.0，arm64 的 Windows/macOS 最早 1.49.0，更早的版本列表里根本没有。没有 rustup 的 `rustup target add`，只有 host 自己的标准库。
+Rust 装的是官方**独立安装包**（不是 rustup）：`rust1.91` 直接给你 `rustc`、`cargo`、`rustdoc`、`rustfmt`、`cargo-fmt`、`clippy`，以及标准库源码（`lib/rustlib/src/rust`，rust-analyzer 用它解析 std，不用再手工补 `rust-src`、也不用下 263 MB 的整份编译器源码）。Windows x64 用 GNU 目标，自带 mingw 链接器，不用先装 Visual Studio；Windows arm64 只能 MSVC，需要本机有 VS C++ 工具链。x64 和 Linux arm64 最早能装到 1.19.0，arm64 的 Windows/macOS 最早 1.49.0，更早的版本列表里根本没有。没有 rustup 的 `rustup target add`，只有 host 自己的标准库。
 
 ### 只下载安装包的工具
 

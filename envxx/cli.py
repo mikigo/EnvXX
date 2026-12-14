@@ -498,8 +498,8 @@ def _add_tool_commands(group: typer.Typer, spec: ToolSpec) -> None:
         if resolved is None:
             resolved = provider.resolve(version)
         if force and store.is_installed(spec.name, resolved, kind=spec.kind):
-            store.remove_path(
-                store.version_dir(spec.name, resolved, kind=spec.kind)
+            _retire_or_fail(
+                store.version_dir(spec.name, resolved, kind=spec.kind), spec.name
             )
         installer.install(provider, resolved, update=update)
 
@@ -529,8 +529,8 @@ def _add_tool_commands(group: typer.Typer, spec: ToolSpec) -> None:
         ):
             raise typer.Abort()
         active = spec.kind == "runtime" and _active_version(spec) == target
-        store.remove_path(
-            store.version_dir(spec.name, target, kind=spec.kind)
+        _retire_or_fail(
+            store.version_dir(spec.name, target, kind=spec.kind), spec.name
         )
         out.print(f"removed {spec.name} {target}")
         if active:
@@ -636,6 +636,27 @@ def _path_entries_for(spec: ToolSpec, *, system: bool = False) -> list[str]:
         for entry in envvars.read_path(system=system).split(envvars.path_sep())
         if entry and envvars._under(entry, str(root))
     ]
+
+
+def _retire_or_fail(target: Path, tool: str) -> None:
+    """Remove a version directory that a running program may still be using.
+
+    Same tolerance as install: a directory Windows refuses to delete is parked
+    under '.retired' and swept on the next start, so an editor holding the
+    toolchain's DLLs cannot break 'uninstall' or '--force'.
+    """
+    try:
+        parked = store.retire_path(target)
+    except OSError as exc:
+        raise UsageError(
+            f"cannot remove {_display_path(target)}: {exc}. "
+            f"Close the programs using it and retry."
+        ) from exc
+    if parked is not None:
+        err.print(
+            f"[dim]{tool} files are still in use by another program; "
+            f"{_display_path(parked)} will be removed next time envxx starts[/dim]"
+        )
 
 
 def _deactivate_or_switch(spec: ToolSpec, removed: str) -> None:
@@ -1199,6 +1220,13 @@ def main(argv: list[str] | None = None) -> int:
     # its own process was still running; this is the first chance to clear it
     try:
         selfupdate.sweep_stale()
+    except OSError:
+        pass
+
+    # the same for a version directory an install had to move aside because a
+    # process (typically an editor's rust-analyzer) still had its files open
+    try:
+        store.sweep_all_retired()
     except OSError:
         pass
 

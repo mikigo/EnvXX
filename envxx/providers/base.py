@@ -178,6 +178,20 @@ class Provider(ABC):
             return None
         return self.spec.default_entrypoint, entry.module
 
+    # -- install verification --------------------------------------------
+    def required_layout(self, version: str) -> list[tuple[str, list[str]]]:
+        """(description, candidate paths) a complete install must contain.
+
+        The entrypoint check alone misses content that is optional to the
+        command line but expected by tooling: Rust's standard library source
+        under lib/rustlib/src is what rust-analyzer reads, and a toolchain
+        unpacked before that component was installed would otherwise stay
+        incomplete forever. A candidate list works like entrypoints': the
+        first path that exists satisfies the requirement, which covers the
+        layouts an upstream renamed between releases.
+        """
+        return []
+
     # -- execution -------------------------------------------------------
     def augment_args(self, version: str, args: list[str]) -> list[str]:
         """Adjust the argv handed to the launcher before it runs.

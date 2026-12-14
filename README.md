@@ -144,6 +144,8 @@ envxx python3.12 list          # 版本无意义，等同 envxx python list
 
 `uninstall` 删掉的如果正好是 PATH 上那个版本，会自动切到剩下的最新版本；一个都不剩就把它从 PATH 摘掉。
 
+Windows 上可能有程序正用着某个版本的文件——典型是编辑器里的 rust-analyzer 把工具链的 `rustc_driver-*.dll` 映射进了进程，这时删不掉，但重命名可以。`install`、`--force` 和 `uninstall` 遇到这种情况会把旧目录改名成 `<版本>.retired`：新版本照常装上，占用它的程序继续用旧路径工作，下一次 `envxx` 启动时再清扫。这些 `.retired` 目录不算已安装版本，`list` 里看不到。只有连改名也失败（目录名本身被占）时才会报错并提示关闭占用它的程序。
+
 ### 运行工具
 
 没装的版本会在第一次调用时自动下载：
@@ -306,7 +308,9 @@ Windows 上两者展示的是注册表里的完整内容。POSIX 的 shell 环�
 
 ### Rust
 
-和 rustup 不同，这里装的是官方**独立安装包**（standalone），不是 rustup 管理的工具链：从 `static.rust-lang.org/dist` 按组件下载 `rustc-<版本>-<host>.tar.xz`、`cargo`、`rust-std`、`rustfmt`、`clippy` 和（Windows GNU 上的）`rust-mingw` 六个包，按 rust 自己的 installer 那样合并到版本目录根下。这六个包合计约 151 MB，而把整包 `rust-<版本>-<host>.tar.xz` 下下来再挑组件是约 290 MB——省下的 140 MB 基本是 `rust-docs`（约 600 MB 解包后）、LLVM 工具和 rust-analyzer 的压缩体积，这些都不装。装完约 845 MB，删掉目录即卸载。
+和 rustup 不同，这里装的是官方**独立安装包**（standalone），不是 rustup 管理的工具链：从 `static.rust-lang.org/dist` 按组件下载 `rustc-<版本>-<host>.tar.xz`、`cargo`、`rust-std`、`rustfmt`、`clippy`、`rust-src` 和（Windows GNU 上的）`rust-mingw` 七个包，按 rust 自己的 installer 那样合并到版本目录根下。这七个包合计约 157 MB，而把整包 `rust-<版本>-<host>.tar.xz` 下下来再挑组件是约 290 MB——省下的 140 MB 基本是 `rust-docs`（约 600 MB 解包后）、LLVM 工具和 rust-analyzer 的压缩体积，这些都不装。装完约 980 MB，删掉目录即卸载。
+
+`rust-src` 是标准库源码，解到 `lib/rustlib/src/rust`，rust-analyzer 靠它回答 `can't load standard library from sysroot`，装完即开箱可用。手工做绿色版通常要另下 `rustc-<版本>-src.tar.xz`（263 MB，整份编译器源码）再改成这个目录名；上游另外发布的 `rust-src` 组件（打包 5.7 MB、解开约 70 MB）内容一致且跨平台通用，所以走组件就行了。它是 toolchain 的一部分而不是可选项：早先装的版本目录里没有这份源码，`install` 会识别为不完整并把缺的组件补上。
 
 Windows x64 用的是 **GNU** 目标（`x86_64-pc-windows-gnu`），它自带 mingw 链接器，装完就能 `rustc`/`cargo build`，不需要机器上先有 Visual Studio。Windows arm64 没有 GNU 构建，只能用 MSVC，链接需要本机有 Visual Studio C++ 工具链，和 rustup 的默认一样。
 

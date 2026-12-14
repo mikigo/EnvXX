@@ -524,7 +524,7 @@ class _Throttled(Exception):
 
 # Hosts that refused a segmented transfer with 429. One attempt per process is
 # enough: within a run, the same mirror will refuse the next file too, and
-# paying five seconds of probe on every download adds up over six Rust
+# paying five seconds of probe on every download adds up over seven Rust
 # component tarballs.
 _no_parallel_hosts: set[str] = set()
 

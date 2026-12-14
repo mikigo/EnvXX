@@ -129,16 +129,19 @@ def install(
             console.print(
                 f"[yellow]{tool} {version} is present but incomplete, reinstalling[/yellow]"
             )
-        store.remove_path(target)
+        _retire(target, quiet=quiet)
 
     store.ensure_dirs()
+    # a directory parked by an earlier run may be free now; clearing it here
+    # means this install's own target can be parked without colliding
+    store.sweep_retired(tool, kind=kind)
     with store.install_lock(tool, version):
         # another process may have finished while we waited
         if _is_complete(provider, version, target):
             _activate(provider, version, quiet=quiet)
             return target
         if target.is_dir():
-            store.remove_path(target)
+            _retire(target, quiet=quiet)
 
         asset = plan.asset
         if not quiet:
@@ -185,7 +188,7 @@ def install(
 
             target.parent.mkdir(parents=True, exist_ok=True)
             if target.exists():
-                store.remove_path(target)
+                _retire(target, quiet=quiet)
             store.activate(staging, target)
         finally:
             if staging.exists():
@@ -273,6 +276,29 @@ def _fetch_installer(provider: Provider, plan, *, quiet: bool) -> Path:
     return dest
 
 
+def _retire(target: Path, *, quiet: bool) -> None:
+    """Clear a previous install out of the way, tolerate a process using it.
+
+    A toolchain can be in use while it is replaced: an editor's rust-analyzer
+    loads the compiler DLLs from the version directory it started with, and
+    Windows refuses to delete a mapped file. That must not turn into a failed
+    install -- what the user asked for is a complete directory, and the old
+    files are only in the way. The retired copy is swept by a later start.
+    """
+    try:
+        parked = store.retire_path(target)
+    except OSError as exc:
+        raise InstallError(
+            f"cannot replace {store.display_path(target)}: {exc}. "
+            f"Close the programs using it and retry."
+        ) from exc
+    if parked is not None and not quiet:
+        console.print(
+            "[dim]a program is still using the old files; they will be "
+            f"removed next time envxx starts ({store.display_path(parked)})[/dim]"
+        )
+
+
 def _host() -> str:
     """Which desktop convention this process is running under.
 
@@ -352,3 +378,9 @@ def _verify_entrypoints(provider: Provider, version: str, staging: Path) -> None
             f"archive for {provider.spec.name} {version} has no {entry.name} "
             f"(looked for {', '.join(candidates)})"
         )
+    for description, paths in provider.required_layout(version):
+        if not any((staging / path).exists() for path in paths):
+            raise InstallError(
+                f"install of {provider.spec.name} {version} has no {description} "
+                f"(looked for {', '.join(paths)})"
+            )

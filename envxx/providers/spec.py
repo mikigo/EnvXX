@@ -102,7 +102,7 @@ class InstallPlan:
     asset: Asset
     # Parts fetched separately and unpacked into one directory. Rust is the
     # case: static.rust-lang.org publishes every component as its own tarball
-    # (~151 MB in all) where the prebuilt bundle is ~290 MB, and only the
+    # (~157 MB in all) where the prebuilt bundle is ~290 MB, and only the
     # components are installed anyway. The first part is the plan's asset.
     assets: tuple[Asset, ...] = ()
     strip_top: bool = True

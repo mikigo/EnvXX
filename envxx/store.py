@@ -16,6 +16,14 @@ HOME_ENV = "ENVXX_HOME"
 # machine; ENVXX_HOME relocates it for a CI job or a test sandbox.
 STORE_DIR = ".envxx"
 
+# A directory whose files Windows will not let go of is moved aside instead of
+# deleted. A process can hold a handle to an open file there -- an editor's
+# rust-analyzer has libgcc_s_seh-1.dll and rustc_driver-*.dll mapped from the
+# toolchain it was started with -- which blocks unlink but not rename. The
+# renamed directory keeps working for that process, and the next start
+# removes it once the handle is gone.
+RETIRED_SUFFIX = ".retired"
+
 
 def global_home() -> Path:
     """The one store, overridable per invocation.
@@ -68,6 +76,11 @@ def assets_dir(tool: str, kind: str = "app") -> Path:
     return tool_dir(tool, kind=kind) / ".assets"
 
 
+def is_retired(name: str) -> bool:
+    """'1.100.1.retired' is a parked version, not an installed one."""
+    return name.endswith(RETIRED_SUFFIX)
+
+
 def installed_versions(tool: str, kind: str = "app") -> list[str]:
     root = tool_dir(tool, kind=kind)
     if not root.is_dir():
@@ -75,7 +88,9 @@ def installed_versions(tool: str, kind: str = "app") -> list[str]:
     return sorted(
         entry.name
         for entry in root.iterdir()
-        if entry.is_dir() and not entry.name.startswith(".")
+        if entry.is_dir()
+        and not entry.name.startswith(".")
+        and not is_retired(entry.name)
     )
 
 
@@ -112,6 +127,21 @@ def locks_dir() -> Path:
     return global_home() / ".locks"
 
 
+def _force_writable(function: object, target: str, _exc: object) -> None:
+    """rmtree retry after the read-only bit is cleared (Windows only)."""
+    os.chmod(target, stat.S_IWRITE)
+    function(target)  # type: ignore[operator]
+
+
+def _rmtree(path: Path) -> None:
+    if os.name == "nt":
+        # onerror is deprecated in 3.12 but onexc does not exist before it,
+        # and this project still supports 3.10
+        shutil.rmtree(path, onerror=_force_writable)
+    else:
+        shutil.rmtree(path)
+
+
 def remove_path(path: Path) -> None:
     """Delete a directory, making read-only files writable first.
 
@@ -120,18 +150,65 @@ def remove_path(path: Path) -> None:
     mode bits), and the caller would then see a directory that exists but
     is incomplete. Clear the flag instead and let a real failure surface.
     """
+    _rmtree(path)
 
-    def _force_writable(function: object, target: str, _exc: object) -> None:
-        # the retry gets one chance after the read-only bit is cleared
-        os.chmod(target, stat.S_IWRITE)
-        function(target)  # type: ignore[operator]
 
-    if os.name == "nt":
-        # onerror is deprecated in 3.12 but onexc does not exist before it,
-        # and this project still supports 3.10
-        shutil.rmtree(path, onerror=_force_writable)
-    else:
-        shutil.rmtree(path)
+def retire_path(path: Path) -> Path | None:
+    """Move a directory out of the way, or delete it. None means it is gone.
+
+    Deleting first keeps the common case free of leftovers; the rename is
+    only the fallback for a directory something is still using. Returns the
+    path it was parked at, which the caller may report to the user.
+    """
+    try:
+        _rmtree(path)
+        return None
+    except OSError:
+        if not path.is_dir():
+            return None
+
+    parked = path.with_name(path.name + RETIRED_SUFFIX)
+    # A previous retirement of the same version may still be waiting for the
+    # next start. Try to clear it; if it too is in use, keep the older one and
+    # leave this attempt reporting the failure it is.
+    if parked.exists():
+        try:
+            _rmtree(parked)
+        except OSError:
+            pass
+    if parked.exists():
+        raise PermissionError(errno.EACCES, "in use", str(path))
+
+    path.rename(parked)
+    return parked
+
+
+def sweep_retired(tool: str, kind: str = "app") -> None:
+    """Delete '.retired' directories a previous install could not remove.
+
+    Called for one tool by an install, and for everything by the CLI start,
+    matching sweep_stale in selfupdate. Failure is ignored: a parked
+    directory is untidy, never a reason for a command to fail.
+    """
+    root = tool_dir(tool, kind=kind)
+    if not root.is_dir():
+        return
+    for entry in root.iterdir():
+        if entry.is_dir() and entry.name.endswith(RETIRED_SUFFIX):
+            try:
+                _rmtree(entry)
+            except OSError:
+                pass
+
+
+def sweep_all_retired() -> None:
+    for kind in ("runtime", "app"):
+        root = kind_dir(kind)
+        if not root.is_dir():
+            continue
+        for tool in root.iterdir():
+            if tool.is_dir() and not tool.name.startswith("."):
+                sweep_retired(tool.name, kind=kind)
 
 
 def remove_version(tool: str, version: str, kind: str = "app") -> None:

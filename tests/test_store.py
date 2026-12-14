@@ -158,3 +158,91 @@ def test_migration_keeps_a_newer_copy(tmp_path):
 
     assert store.migrate_layout(store_dir, {"python"}) == []
     assert (store_dir / "runtime" / "python" / "1.0").is_dir()
+
+
+# -- a directory something is still using ------------------------------------
+def test_retire_path_deletes_when_nothing_holds_it():
+    store.ensure_dirs()
+    root = store.version_dir("rust", "1.100.1", kind="runtime")
+    (root / "bin").mkdir(parents=True)
+    (root / "bin" / "rustc").write_bytes(b"exe")
+
+    assert store.retire_path(root) is None
+    assert not root.exists()
+    assert not (root.parent / (root.name + ".retired")).exists()
+
+
+def test_retire_path_parks_a_directory_that_cannot_be_deleted(monkeypatch):
+    """rust-analyzer keeps a compiler DLL mapped; Windows refuses to unlink it.
+
+    A rename is allowed, so the install can go ahead and the old tree is
+    swept once the process lets go.
+    """
+    store.ensure_dirs()
+    root = store.version_dir("rust", "1.100.1", kind="runtime")
+    (root / "bin").mkdir(parents=True)
+    (root / "bin" / "libgcc_s_seh-1.dll").write_bytes(b"dll")
+
+    def locked(path):
+        raise PermissionError("in use")
+
+    monkeypatch.setattr(store, "_rmtree", locked)
+
+    parked = store.retire_path(root)
+
+    assert parked == root.parent / "1.100.1.retired"
+    assert parked.is_dir()
+    assert (parked / "bin" / "libgcc_s_seh-1.dll").is_file()
+    assert not root.exists()
+
+
+def test_a_parked_version_is_not_listed_as_installed():
+    store.ensure_dirs()
+    store.version_dir("rust", "1.100.1", kind="runtime").mkdir(parents=True)
+    (store.tool_dir("rust", kind="runtime") / "1.99.1.retired").mkdir()
+
+    assert store.installed_versions("rust", kind="runtime") == ["1.100.1"]
+
+
+def test_retire_path_reports_a_parked_copy_it_cannot_clear(monkeypatch):
+    store.ensure_dirs()
+    root = store.version_dir("rust", "1.100.1", kind="runtime")
+    root.mkdir(parents=True)
+    (root.parent / "1.100.1.retired").mkdir()
+
+    def locked(path):
+        raise PermissionError("in use")
+
+    monkeypatch.setattr(store, "_rmtree", locked)
+
+    with pytest.raises(PermissionError):
+        store.retire_path(root)
+
+
+def test_sweep_retired_clears_only_parked_directories():
+    store.ensure_dirs()
+    tool = store.tool_dir("rust", kind="runtime")
+    (tool / "1.100.1").mkdir(parents=True)
+    (tool / "1.99.1.retired").mkdir()
+    (tool / ".assets").mkdir()
+
+    store.sweep_retired("rust", kind="runtime")
+
+    assert (tool / "1.100.1").is_dir()
+    assert (tool / ".assets").is_dir()
+    assert not (tool / "1.99.1.retired").exists()
+
+
+def test_sweep_all_retired_leaves_a_directory_still_in_use(monkeypatch):
+    store.ensure_dirs()
+    parked = store.tool_dir("rust", kind="runtime") / "1.99.1.retired"
+    parked.mkdir(parents=True)
+
+    def locked(path):
+        raise PermissionError("in use")
+
+    monkeypatch.setattr(store, "_rmtree", locked)
+
+    store.sweep_all_retired()  # must not raise
+
+    assert parked.is_dir()

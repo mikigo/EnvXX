@@ -329,13 +329,15 @@ def test_rust_plan_targets_the_host_triple(plat, arch, triple):
     provider._versions = []
     plan = provider.plan("1.91.0")
     parts = {asset.filename for asset in plan.all_assets()}
-    # one tarball per component, all for this host
+    # one tarball per component, all for this host, plus the host-independent
+    # standard library source
     assert parts == {
         f"rustc-1.91.0-{triple}.tar.xz",
         f"cargo-1.91.0-{triple}.tar.xz",
         f"rust-std-1.91.0-{triple}.tar.xz",
         f"rustfmt-1.91.0-{triple}.tar.xz",
         f"clippy-1.91.0-{triple}.tar.xz",
+        "rust-src-1.91.0.tar.xz",
     } | ({f"rust-mingw-1.91.0-{triple}.tar.xz"} if "windows-gnu" in triple else set())
     for asset in plan.all_assets():
         assert asset.url == f"https://static.rust-lang.org/dist/{asset.filename}"
@@ -345,9 +347,9 @@ def test_rust_plan_targets_the_host_triple(plat, arch, triple):
 
 def test_rust_plan_fetches_components_not_the_bundle():
     plan = RustProvider(Platform("windows", "x64")).plan("1.91.0")
-    # the bundle is one file of ~290 MB; the components add up to ~151 MB
+    # the bundle is one file of ~290 MB; the components add up to ~157 MB
     assert plan.asset.filename == "rustc-1.91.0-x86_64-pc-windows-gnu.tar.xz"
-    assert len(plan.all_assets()) == 6
+    assert len(plan.all_assets()) == 7
     assert all("rust-1.91.0-" not in a.filename for a in plan.all_assets())
 
 
@@ -358,8 +360,30 @@ def test_rust_plan_merges_the_component_tree_at_the_root():
     assert plan.strip_top is False
     assert plan.components == (
         "rustc", "cargo", "rust-std-x86_64-pc-windows-gnu", "rust-mingw",
-        "rustfmt-preview", "clippy-preview",
+        "rustfmt-preview", "clippy-preview", "rust-src",
     )
+
+
+def test_rust_installs_the_standard_library_source():
+    """rust-analyzer needs lib/rustlib/src/rust to resolve std.
+
+    The manual portable setup copies rustc-<version>-src.tar.xz (263 MB) there
+    and renames the directory; upstream also publishes the same tree as the
+    rust-src component (5.7 MB packed), which the extractor already folds to
+    that layout. Without it rust-analyzer reports "can't load standard library
+    from sysroot".
+    """
+    plan = RustProvider(Platform("windows", "x64")).plan("1.91.0")
+    src = [a for a in plan.all_assets() if a.filename == "rust-src-1.91.0.tar.xz"]
+    assert len(src) == 1
+    assert "rust-src" in plan.components
+
+
+def test_rust_requires_the_stdlib_source_in_an_install():
+    provider = RustProvider(Platform("windows", "x64"))
+    assert provider.required_layout("1.91.0") == [
+        ("standard library source", ["lib/rustlib/src/rust"]),
+    ]
 
 
 def test_rust_linux_components_skip_rust_mingw():
@@ -420,7 +444,7 @@ def test_runtimes_recover_cached_versions_from_archive_names(win):
         for part in (
             "rustc", "cargo", "rust-std", "rustfmt", "clippy", "rust-mingw",
         )
-    ]
+    ] + ["rust-src-1.100.1.tar.xz"]
     names = {
         "cpython-3.10.22+20261009-x86_64-pc-windows-msvc-install_only.tar.gz",
         "node-v22.14.0-win-x64.zip",
@@ -437,8 +461,12 @@ def test_runtimes_recover_cached_versions_from_archive_names(win):
     assert set(JdkProvider(win).cached_plans(names)) == {"21.0.5"}
     assert set(RustProvider(win).cached_plans(names)) == {"1.100.1"}
 
-    # a partial Rust set is not installable offline
-    partial = {"rustc-1.100.1-x86_64-pc-windows-gnu.tar.xz"}
+    # a partial Rust set is not installable offline; rust-src alone is one of
+    # the parts, so the version still needs every component tarball
+    partial = {
+        "rustc-1.100.1-x86_64-pc-windows-gnu.tar.xz",
+        "rust-src-1.100.1.tar.xz",
+    }
     assert RustProvider(win).cached_plans(partial) == {}
 
 # -- PATH directories per runtime --------------------------------------------
