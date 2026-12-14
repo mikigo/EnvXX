@@ -560,3 +560,16 @@ def test_a_locked_legacy_launcher_does_not_fail_the_cleanup(windows, home, monke
     assert windows["PATH"] == r"C:\Windows"
     assert str(folder) in removed
     assert folder.is_dir()  # left for the next start
+
+
+def test_a_posix_entry_is_displayed_as_an_absolute_path(posix, live_store, monkeypatch):
+    """The rc block keeps '$HOME/...'; the table must show a real location."""
+    monkeypatch.setattr(envvars, "is_windows", lambda: False)
+    root = live_store / "runtime" / "python"
+    bin_dir = root / "3.11.18" / "bin"
+    envvars.activate_tool_paths(root, [root / "3.11.18", bin_dir])
+
+    raw = envvars._posix_path_entries()
+    assert all(entry.startswith("$HOME/") for entry in raw), raw
+    assert envvars.expand_entry(raw[0]) == str(root / "3.11.18")
+    assert envvars.expand_entry(raw[1]) == str(bin_dir)

@@ -4,6 +4,7 @@ import errno
 import json
 import os
 import re
+import shutil
 import sys
 from pathlib import Path
 
@@ -808,22 +809,27 @@ def _print_path_table(*, system: bool) -> None:
     entries = [entry for entry in entries if entry]
 
     title = f"{scope} PATH" if envvars.is_windows() else f"{scope} PATH (envxx-managed entries)"
-    table = Table(title=title, header_style="bold")
-    table.add_column("directory")
-    table.add_column("managed by")
+    # a path is the one thing in this table that must not be cut, and a table
+    # laid out to the terminal width truncates it. no_wrap keeps every row on
+    # one line, and a console wider than any terminal stops rich shrinking it.
+    table = Table(
+        title=title, header_style="bold", box=None, pad_edge=False, show_lines=False
+    )
+    table.add_column("directory", no_wrap=True)
+    table.add_column("managed by", no_wrap=True)
 
     for entry in entries:
-        # display the entry as the user wrote it; _normalized lowercases on
-        # Windows, which is right for comparison and wrong for a path shown
-        shown = Path(os.path.expandvars(os.path.expanduser(entry)))
-        table.add_row(store.display_path(shown), _managed_owner(entry))
+        # a real location, not the '$HOME/...' spelling the rc file keeps:
+        # this table is read to see what is actually on PATH
+        table.add_row(envvars.expand_entry(entry), _managed_owner(entry))
 
     if not entries:
         err.print(f"[dim]the {scope} PATH is empty[/dim]")
         if not system and _env_pinned():
             err.print("[dim](ENVXX_HOME is set, so PATH is left alone)[/dim]")
         return
-    out.print(table)
+    wide = Console(width=max(200, shutil.get_terminal_size().columns))
+    wide.print(table)
     if not envvars.is_windows():
         err.print("[dim]the rest of PATH lives in the shell, not in the rc block[/dim]")
     _remind_new_shell()

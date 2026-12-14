@@ -1131,6 +1131,9 @@ def test_install_reports_a_path_failure_without_failing_the_install(monkeypatch,
 def test_use_activates_an_installed_runtime(tmp_path, monkeypatch, capsys):
     from envxx.cli import main
 
+    # pin the host: the directories to activate differ per platform (Scripts
+    # on Windows, bin elsewhere), and the suite also runs as the other one
+    _force_platform(monkeypatch, "windows")
     monkeypatch.setattr("envxx.cli._env_pinned", lambda: False)
     target = store.version_dir("python", "3.11.18", kind="runtime")
     monkeypatch.setattr(
@@ -1258,6 +1261,10 @@ def test_path_shows_the_whole_path_and_who_manages_each_entry(monkeypatch, capsy
     assert "python 3.11.18" in printed
     assert "3.11.18" in printed
     assert "Windows" in printed
+    # a real location, not the '~/.envxx/...' shorthand. rich wraps a long
+    # path across lines, so compare with the whitespace removed.
+    assert "".join(str(target).split()) in "".join(printed.split())
+    assert "~/.envxx" not in printed
 
 
 def test_path_remove_all_clears_every_runtime(monkeypatch, capsys):

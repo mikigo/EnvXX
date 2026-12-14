@@ -140,7 +140,7 @@ Rust 装的是官方**独立安装包**（不是 rustup）：`rust1.91` 直接�
 ```bash
 envxx python3.10 install        # python 和 pip 进入 PATH
 envxx python3.10 use            # 已安装的版本切换为当前版本
-envxx path                      # 列出 PATH，标出哪些目录属于哪个运行时
+envxx path                      # 列出 PATH（绝对路径），标出哪些目录属于哪个运行时
 envxx path -s                   # 系统级 PATH
 envxx path --sync               # 按已安装版本重建
 envxx path --remove-all         # 全部摘掉

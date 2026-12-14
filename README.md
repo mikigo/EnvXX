@@ -217,7 +217,7 @@ envxx python list              # 标出哪个版本 (on PATH)
 管理这些条目：
 
 ```bash
-envxx path                     # 列出 PATH，标出哪些目录属于哪个运行时
+envxx path                     # 列出 PATH（绝对路径），标出哪些目录属于哪个运行时
 envxx path -s                  # 系统级 PATH
 envxx path --sync              # 按已安装的版本重建（手工删过目录、或迁移机器后）
 envxx path --remove-all        # 一次性摘掉所有 envxx 管理的目录

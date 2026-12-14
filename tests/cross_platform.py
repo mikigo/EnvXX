@@ -45,19 +45,34 @@ def _cross_platform_host(request):
         yield
         return
 
+    import envxx.cli as cli
     import envxx.envvars as envvars
     import envxx.install as install
+    import envxx.platforms as platforms
 
     saved = {
         "install._host": install._host,
         "envvars.is_windows": envvars.is_windows,
+        "cli.detect_platform": cli.detect_platform,
     }
+    real_detect = platforms.detect_platform
+    arch = real_detect().arch
+
+    def detect(system=None, machine=None):
+        if system is not None or machine is not None:
+            return real_detect(system, machine)
+        return platforms.Platform(host, arch)
 
     install._host = lambda: host
     envvars.is_windows = lambda: host == "windows"
+    # commands resolve their provider through the CLI's import, so pinning
+    # that is what makes a runtime's PATH directories match the pretended
+    # host instead of the machine running the suite
+    cli.detect_platform = detect
 
     try:
         yield
     finally:
         install._host = saved["install._host"]
         envvars.is_windows = saved["envvars.is_windows"]
+        cli.detect_platform = saved["cli.detect_platform"]

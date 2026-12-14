@@ -80,18 +80,25 @@ def _reject_path_name(name: str) -> None:
         )
 
 
-def _normalized(value: str) -> str:
-    """A PATH entry in the form two entries can be compared by.
+def expand_entry(value: str) -> str:
+    """A PATH entry as an absolute path.
 
-    '$HOME' and '~' are resolved against the real home directory rather than
-    the environment, because a startup file may be read by a process whose
-    HOME is unset (and on Windows it never is).
+    '$HOME' is resolved against the real home directory rather than the
+    environment, because a startup file may be read by a process whose HOME
+    is unset (and on Windows it never is). The result keeps its case: this is
+    what a user reads.
     """
     expanded = value
     if expanded.startswith("$HOME"):
         expanded = str(Path.home()) + expanded[len("$HOME"):]
-    expanded = os.path.expanduser(os.path.expandvars(expanded))
-    return os.path.normcase(os.path.normpath(expanded))
+    # native separators: a '$HOME/...' entry is written with '/' for the
+    # shell, but a Windows path shown to a Windows user reads with '\'
+    return os.path.normpath(os.path.expanduser(os.path.expandvars(expanded)))
+
+
+def _normalized(value: str) -> str:
+    """A PATH entry in the form two entries can be compared by."""
+    return os.path.normcase(os.path.normpath(expand_entry(value)))
 
 
 def _same_path(left: str, right: str) -> bool:
