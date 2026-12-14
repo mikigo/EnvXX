@@ -4,7 +4,6 @@ import errno
 import json
 import os
 import re
-import shutil
 import sys
 from pathlib import Path
 
@@ -12,7 +11,7 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
-from . import __version__, deps, envvars, project, selfupdate, shims, store
+from . import __version__, envvars, selfupdate, store
 from . import install as installer
 from . import run as runner
 from ._click import ClickExit, ClickNoArgsIsHelp, ClickUsageError
@@ -42,7 +41,6 @@ class _ExitCode(Exception):
 
 
 PANEL_MANAGE = "Manage envxx"
-PANEL_PROJECT = "Project environment"
 PANEL_RUNTIME = "Runtimes"
 PANEL_APP = "Portable applications"
 PANEL_INSTALLER = "Installer applications"
@@ -65,17 +63,6 @@ class _GroupedCommands(typer.core.TyperGroup):
         for name in names:
             command = self.get_command(ctx, name)
             if command is None or getattr(command, "rich_help_panel", None):
-                continue
-            if name in (
-                "init",
-                "sync",
-                "lock",
-                "status",
-                "exec",
-                "task",
-                "shell",
-            ):
-                command.rich_help_panel = PANEL_PROJECT
                 continue
             command.rich_help_panel = panels.get(name, PANEL_MANAGE)
         return names
@@ -104,7 +91,7 @@ app = typer.Typer(
         "envxx node22 -v\n"
         "envxx claude\n"
         "envxx node search\n"
-        "envxx python3.10 set-path    # afterwards just 'python3.10'"
+        "envxx python3.10 use      # put 3.10 on PATH as 'python'"
     ),
 )
 
@@ -148,103 +135,53 @@ def _provider(spec: ToolSpec) -> Provider:
 # ---------------------------------------------------------------------------
 # version resolution
 # ---------------------------------------------------------------------------
-def _scope(spec: ToolSpec, global_: bool) -> str:
-    """Which store this command addresses: 'project' or 'global'.
-
-    A runtime belongs to the project unless --global says otherwise; an
-    application only ever has a global form, so the flag is accepted and
-    irrelevant. ENVXX_HOME pins the process to one store, project stores
-    included, and wins over both.
-    """
-    if spec.kind != "runtime":
-        return "global"
-    return "global" if global_ else "project"
+def _env_pinned() -> bool:
+    """ENVXX_HOME is set: this process addresses one explicit store."""
+    return bool(os.environ.get(store.HOME_ENV))
 
 
 def _installed_versions(provider: Provider) -> list[str]:
-    """Versions already on disk for this tool, project store first.
-
-    A runtime can be installed in a project store or the global one, and a
-    run should use whichever has the version asked for. Applications only
-    ever live in the global store, so there is one place to look.
-    """
     spec = provider.spec
-    project = store.project_store() if spec.kind == "runtime" else None
-    if project is None:
-        return store.installed_versions(spec.name, kind=spec.kind)
-
-    # project versions win on a tie: a checkout that installed its own copy
-    # did so deliberately, and pip-installed packages live there
-    seen: list[str] = []
-    for root in (project, store.global_home()):
-        for version in store.versions_in(root, spec.name, spec.kind):
-            if version not in seen:
-                seen.append(version)
-    return seen
+    return store.installed_versions(spec.name, kind=spec.kind)
 
 
 def _ensure_installed(
-    provider: Provider, query: str | None, *, global_: bool = False
-) -> tuple[str, str]:
-    """(version, scope) to run; installs into that scope when nothing fits.
+    provider: Provider, query: str | None
+) -> tuple[str, bool]:
+    """(version to run, whether it was just installed).
 
-    An installed match wins over downloading another copy: a global runtime
-    already on the machine serves a run from inside a project, and the caller
-    is told which one it got. Explicit installs never consult the other store;
-    a run does, because the user asked to execute something, not to place it.
+    An installed match wins over downloading another copy. With nothing
+    installed, a complete archive already in downloads/ is enough: resolving
+    the catalogue here would pick a newer patch and fetch it, which is
+    exactly the download the cache was meant to avoid.
     """
     spec = provider.spec
-    scope = _scope(spec, global_)
-    manifest_project = (
-        spec.kind == "runtime" and not global_ and project.find_project() is not None
+    installed = store.installed_versions(spec.name, kind=spec.kind)
+    match = (
+        best_match(installed, query)
+        if query
+        else (max(installed, key=version_key) if installed else None)
     )
+    if match:
+        return match, False
 
-    if scope == "project" and store.project_store() is not None:
-        local = store.versions_in(store.project_store(), spec.name, spec.kind)
-        match = (
-            best_match(local, query)
-            if query
-            else (max(local, key=version_key) if local else None)
-        )
-        if match:
-            return match, "project"
-
-    # A manifest says this checkout is the environment. A global copy must
-    # not capture a run (and especially a pip install) that belongs here.
-    if not manifest_project:
-        global_versions = store.installed_versions(spec.name, kind=spec.kind)
-        match = (
-            best_match(global_versions, query)
-            if query
-            else (max(global_versions, key=version_key) if global_versions else None)
-        )
-        if match:
-            return match, "global"
-
-    # Nothing installed: a complete archive already in downloads/ is enough.
-    # Resolving the catalogue here would pick a newer patch and fetch it,
-    # which is exactly the download the cache was meant to avoid.
     cached = installer.cached_versions(provider)
     match = (
         best_match(cached, query)
         if query
         else (max(cached, key=version_key) if cached else None)
     )
-    if match:
-        installer.install(provider, match, scope=scope)
-        return match, scope
+    if match is None:
+        match = provider.resolve(query)
 
-    version = provider.resolve(query)
-    installer.install(provider, version, scope=scope)
-    return version, scope
+    installer.install(provider, match)
+    return match, True
 
 
 def _split_entrypoint(
     provider: Provider,
     version: str,
     args: list[str],
-    *,
-    scope: str | None = None,
 ) -> tuple[str | None, list[str]]:
     """'envxx node22 npm run dev' -> ('npm', ['run', 'dev']).
 
@@ -263,10 +200,7 @@ def _split_entrypoint(
     declared = {entry.name for entry in spec.entrypoints} - {spec.default_entrypoint}
     if head in declared:
         return head, args[1:]
-    if (
-        spec.script_dirs
-        and provider.script_path(version, head, scope=scope) is not None
-    ):
+    if spec.script_dirs and provider.script_path(version, head) is not None:
         return head, args[1:]
     return None, args
 
@@ -281,7 +215,7 @@ def _split_target(target: str) -> tuple[str, str | None, str | None]:
     return name, query or None, (entry or None) if sep else None
 
 
-def _dispatch_run(token: str, rest: list[str], *, global_: bool = False) -> int:
+def _dispatch_run(token: str, rest: list[str]) -> int:
     """Handle 'python3.11 ...', 'node22 ...', bare app names and 'envxx run'."""
     if token == "run":
         if not rest:
@@ -294,25 +228,51 @@ def _dispatch_run(token: str, rest: list[str], *, global_: bool = False) -> int:
         if spec is None:
             raise UsageError(f"unknown tool: {name}")
         provider = _provider(spec)
-        version, scope = _ensure_installed(provider, query, global_=global_)
-        return runner.run(provider, version, args, entrypoint=entry, scope=scope)
+        version, installed_now = _ensure_installed(provider, query)
+        _confirm_activation(spec, version, query, installed_now)
+        return runner.run(provider, version, args, entrypoint=entry)
 
     matched = _match_selector(token)
     if matched:
         spec, query = matched
         provider = _provider(spec)
-        version, scope = _ensure_installed(provider, query, global_=global_)
-        entry, args = _split_entrypoint(provider, version, rest, scope=scope)
-        return runner.run(provider, version, args, entrypoint=entry, scope=scope)
+        version, installed_now = _ensure_installed(provider, query)
+        _confirm_activation(spec, version, query, installed_now)
+        entry, args = _split_entrypoint(provider, version, rest)
+        return runner.run(provider, version, args, entrypoint=entry)
 
     spec = _find_spec(token)
     if spec is not None:
+        if spec.installer:
+            raise UsageError(
+                f"{spec.name} is an installer; run 'envxx {spec.name} install' "
+                f"to download it"
+            )
         provider = _provider(spec)
-        version, scope = _ensure_installed(provider, None, global_=global_)
-        entry, args = _split_entrypoint(provider, version, rest, scope=scope)
-        return runner.run(provider, version, args, entrypoint=entry, scope=scope)
+        version, installed_now = _ensure_installed(provider, None)
+        _confirm_activation(spec, version, None, installed_now)
+        entry, args = _split_entrypoint(provider, version, rest)
+        return runner.run(provider, version, args, entrypoint=entry)
 
     raise UsageError(f"unknown command: {token}")
+
+
+def _confirm_activation(
+    spec: ToolSpec, version: str, query: str | None, installed_now: bool
+) -> None:
+    """Mention a runtime that was fetched by a run, not by an explicit install.
+
+    Installing a runtime on demand must not rewrite PATH on its own: running
+    a script is not a request to make that version the machine-wide default.
+    The user is told how to make it so.
+    """
+    if spec.kind != "runtime" or not installed_now or _env_pinned():
+        return
+    label = query or version
+    err.print(
+        f"[dim]downloaded {spec.name} {version}; "
+        f"run 'envxx {spec.name}{label} use' to put it on PATH[/dim]"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -333,9 +293,9 @@ def _installer_path_of(provider: Provider, version: str | None) -> str:
 def _list_installers(spec: ToolSpec) -> None:
     """Show downloaded installers.
 
-    An installer never lands in tools/, so 'installed' would always be false.
-    What the user wants to know is which installers are sitting in downloads/
-    waiting to be run.
+    An installer never lands in runtime/ or app/, so 'installed' would always
+    be false. What the user wants to know is which installers are sitting in
+    downloads/ waiting to be run.
     """
     provider = _provider(spec)
     table = Table(title=f"{spec.name} installers", header_style="bold")
@@ -378,7 +338,7 @@ def _fmt_size(size: int | None) -> str:
 
 
 def _display_path(path: Path) -> str:
-    """Show paths inside the store relative to whichever root is in use."""
+    """Show paths inside the store relative to the one store in use."""
     return store.display_path(path)
 
 
@@ -407,19 +367,13 @@ MANAGE_COMMANDS = (
     "update",
     "where",
     "rm",
-    "set-path",
+    "use",
 )
 
 # Of those, the ones that take a version argument. 'list' and 'search' scope
 # over every installed or published version, so a selector in front of them
 # carries no meaning and is simply dropped.
-VERSIONED_COMMANDS = ("install", "uninstall", "where", "rm", "set-path")
-
-# Of those, the ones that accept --global/-g. 'set-path' is deliberately
-# absent: a shim must point at a global install, so there is no project form
-# to choose. The flag is forwarded to Typer because these commands are parsed
-# there, not by the manual dispatch that handles a bare run.
-GLOBAL_COMMANDS = ("list", "install", "uninstall", "rm", "where")
+VERSIONED_COMMANDS = ("install", "uninstall", "where", "rm", "use")
 
 
 def _add_tool_commands(group: typer.Typer, spec: ToolSpec) -> None:
@@ -472,52 +426,31 @@ def _add_tool_commands(group: typer.Typer, spec: ToolSpec) -> None:
             err.print(f"[yellow]no {spec.name} versions for this platform[/yellow]")
 
     @group.command("list")
-    def list_cmd(
-        global_: bool = typer.Option(
-            False, "--global", "-g", help="show only the global store"
-        ),
-    ) -> None:
+    def list_cmd() -> None:
         """Versions already downloaded."""
         if spec.installer:
             _list_installers(spec)
             return
-        # a runtime can sit in both stores, and which one runs depends on the
-        # directory: show both and name the origin, or a project copy would be
-        # invisible from the project root and the global one from anywhere
-        rows: list[tuple[str, Path]] = []
-        project = (
-            store.project_store() if spec.kind == "runtime" and not global_ else None
-        )
-        if project is not None:
-            for version in store.versions_in(project, spec.name, spec.kind):
-                rows.append((version, project / spec.kind / spec.name / version))
-        for version in store.installed_versions(spec.name, kind=spec.kind):
-            rows.append(
-                (
-                    version,
-                    store.global_home() / spec.kind / spec.name / version,
-                )
+        rows = [
+            (
+                version,
+                store.version_dir(spec.name, version, kind=spec.kind),
             )
+            for version in store.installed_versions(spec.name, kind=spec.kind)
+        ]
         if not rows:
             err.print(f"[dim]no {spec.name} versions installed[/dim]")
             return
         table = Table(title=f"{spec.name} installed", header_style="bold")
         table.add_column("version")
-        table.add_column("store")
         table.add_column("path")
         table.add_column("size", justify="right")
+        active = _active_version(spec)
         for version, path in sorted(
             rows, key=lambda row: version_key(row[0]), reverse=True
         ):
-            located = store.project_store()
-            origin = (
-                "project"
-                if located is not None and path.is_relative_to(located)
-                else "global"
-            )
-            table.add_row(
-                version, origin, _display_path(path), _fmt_size(_dir_size(path))
-            )
+            label = version + (" [green](on PATH)[/green]" if version == active else "")
+            table.add_row(label, _display_path(path), _fmt_size(_dir_size(path)))
         out.print(table)
 
     @group.command("install")
@@ -534,26 +467,13 @@ def _add_tool_commands(group: typer.Typer, spec: ToolSpec) -> None:
             "-U",
             help="ask the catalogue for the newest version instead of installing a cached one",
         ),
-        global_: bool = typer.Option(
-            False,
-            "--global",
-            "-g",
-            help=(
-                "install into the global store"
-                if spec.kind == "runtime"
-                else "ignored: this tool is always global"
-            ),
-        ),
     ) -> None:
         """Download and install a version.
 
-        A runtime installs into this directory's project store, creating
-        .envxx when there is none; --global puts it in ~/.envxx instead. An
-        application has no project form, so it always goes to ~/.envxx.
+        A runtime also becomes the one on PATH: its directories replace any
+        earlier version of the same tool, at the front of PATH.
         """
         provider = _provider(spec)
-        scope = _scope(spec, global_)
-        root = store.store_for(spec.kind, scope)
         resolved = None
         if not update and spec.kind == "runtime":
             # Prefer what is already installed, then a complete archive in
@@ -561,7 +481,7 @@ def _add_tool_commands(group: typer.Typer, spec: ToolSpec) -> None:
             # explicit request to look at the published catalogue instead.
             # Applications keep asking the catalogue: their 'install' with no
             # version means 'the latest', not 'whatever is here'.
-            installed = store.versions_in(root, spec.name, spec.kind)
+            installed = store.installed_versions(spec.name, kind=spec.kind)
             resolved = (
                 best_match(installed, version)
                 if version
@@ -576,11 +496,11 @@ def _add_tool_commands(group: typer.Typer, spec: ToolSpec) -> None:
                 )
         if resolved is None:
             resolved = provider.resolve(version)
-        if force and store.is_installed_at(spec.name, resolved, spec.kind, scope):
+        if force and store.is_installed(spec.name, resolved, kind=spec.kind):
             store.remove_path(
-                store.version_dir(spec.name, resolved, kind=spec.kind, scope=scope)
+                store.version_dir(spec.name, resolved, kind=spec.kind)
             )
-        installer.install(provider, resolved, scope=scope, update=update)
+        installer.install(provider, resolved, update=update)
 
     # apps get an 'rm' shorthand below; listing both with the same description
     # is just noise, so keep 'uninstall' working but out of the help
@@ -588,21 +508,16 @@ def _add_tool_commands(group: typer.Typer, spec: ToolSpec) -> None:
     def uninstall_cmd(
         version: str | None = typer.Argument(None, help="version to remove"),
         yes: bool = typer.Option(False, "--yes", "-y", help="skip confirmation"),
-        global_: bool = typer.Option(
-            False, "--global", "-g", help="remove from the global store"
-        ),
     ) -> None:
         """Remove an installed version."""
-        scope = _scope(spec, global_)
-        root = store.store_for(spec.kind, scope)
-        versions = store.versions_in(root, spec.name, spec.kind)
-        if not versions:
-            hint = (
-                "; it may be installed globally, retry with -g"
-                if scope == "project"
-                else ""
+        if spec.installer:
+            raise UsageError(
+                f"{spec.name} is an installer; delete its file from "
+                f"{_display_path(store.downloads_dir())} instead"
             )
-            raise UsageError(f"no {spec.name} versions installed{hint}")
+        versions = store.installed_versions(spec.name, kind=spec.kind)
+        if not versions:
+            raise UsageError(f"no {spec.name} versions installed")
         target = (
             best_match(versions, version) if version else max(versions, key=version_key)
         )
@@ -612,10 +527,13 @@ def _add_tool_commands(group: typer.Typer, spec: ToolSpec) -> None:
             f"remove {spec.name} {target}?", default=False
         ):
             raise typer.Abort()
+        active = spec.kind == "runtime" and _active_version(spec) == target
         store.remove_path(
-            store.version_dir(spec.name, target, kind=spec.kind, scope=scope)
+            store.version_dir(spec.name, target, kind=spec.kind)
         )
         out.print(f"removed {spec.name} {target}")
+        if active:
+            _deactivate_or_switch(spec, target)
 
     if spec.kind == "app":
         # 'rm' is the usual shorthand for an app-style tool
@@ -626,14 +544,11 @@ def _add_tool_commands(group: typer.Typer, spec: ToolSpec) -> None:
             """Install the newest version and point the default at it."""
             provider = _provider(spec)
             latest = provider.default_version()
-            # only applications get 'update', and an application is always global
-            installed = store.installed_versions(
-                spec.name, kind=spec.kind, scoped=False
-            )
+            installed = store.installed_versions(spec.name, kind=spec.kind)
             if latest in installed:
                 out.print(f"{spec.name} {latest} is already the latest")
             else:
-                installer.install(provider, latest, scope="global")
+                installer.install(provider, latest)
             older = sorted(
                 (v for v in installed if v != latest), key=version_key, reverse=True
             )
@@ -647,18 +562,13 @@ def _add_tool_commands(group: typer.Typer, spec: ToolSpec) -> None:
     @group.command("where")
     def where_cmd(
         version: str | None = typer.Argument(None),
-        global_: bool = typer.Option(
-            False, "--global", "-g", help="resolve against the global store"
-        ),
     ) -> None:
         """Print the absolute path of an installed launcher."""
         provider = _provider(spec)
         if spec.installer:
             typer.echo(_installer_path_of(provider, version))
             return
-        scope = _scope(spec, global_)
-        root = store.store_for(spec.kind, scope)
-        installed = store.versions_in(root, spec.name, spec.kind)
+        installed = store.installed_versions(spec.name, kind=spec.kind)
         resolved = (
             best_match(installed, version)
             if version
@@ -668,108 +578,21 @@ def _add_tool_commands(group: typer.Typer, spec: ToolSpec) -> None:
             raise UsageError(f"{spec.name} {version or ''} is not installed".strip())
         # a path is meant to be copied into an editor or a script, so no rich
         # wrapping: at 80 columns it would break the path across two lines
-        typer.echo(runner.which(provider, resolved, scope=scope))
+        typer.echo(runner.which(provider, resolved))
 
-    # an installer has no binary to point a shim at, so the command would
-    # only ever fail; hiding it keeps the help honest
-    @group.command("set-path", hidden=spec.installer)
-    def set_path_shim(
-        version: str | None = typer.Argument(
-            None, help="version to point at (default: the newest installed)"
-        ),
-        remove: bool = typer.Option(False, "--remove", help="delete the shim"),
-    ) -> None:
-        """Create a launcher in the bin directory so the tool can be called by name."""
-        if spec.installer:
-            raise UsageError(
-                f"{spec.name} is an installer; it has no command to put on PATH"
-            )
-        provider = _provider(spec)
+    # an installer has no binary to activate, so the command would only ever
+    # fail for it; an application has no command name of its own to put on
+    # PATH. Only runtimes are registered with an entry to switch.
+    if spec.kind == "runtime" and not spec.installer:
 
-        # A shim is a PATH entry, and PATH is machine-wide. A runtime that
-        # only exists inside this project would produce a command that breaks
-        # the moment the checkout is removed, so a project copy is never
-        # pointed at: the user has to install it globally first.
-        if spec.kind == "runtime":
-            globally_installed = store.installed_versions(spec.name, kind=spec.kind)
-            if not globally_installed:
-                raise UsageError(
-                    f"{spec.name} has no global install; a PATH shim must point "
-                    f"at one.\nrun 'envxx {spec.name} install -g' first"
-                )
-
-        if remove:
-            target = version
-            removed = []
-            for installed_version in _installed_versions(provider):
-                if target and not best_match([installed_version], target):
-                    continue
-                label = target or _default_label(provider, installed_version)
-                removed.extend(shims.remove(spec.name, label))
-            if not removed:
-                raise UsageError(f"no {spec.name} shim to remove")
-            for path in removed:
-                out.print(f"removed {_display_path(path)}")
-            return
-
-        resolved = shims.require_installed(provider, version)
-        # the command is named after what the user asked for ('python3.10'),
-        # not the resolved patch, so a patch upgrade does not orphan it
-        label = version or _default_label(provider, resolved)
-        written = shims.create(provider, resolved, label=label)
-        name = shims.shim_name(spec.name, label)
-        for path in written:
-            out.print(f"created {_display_path(path)}")
-
-        folder = shims.shim_dir()
-        if _ensure_bin_on_path(folder):
-            _remind_new_shell()
-            out.print(f"[dim]run '{name}' once the terminal is reopened[/dim]")
-
-
-def _ensure_bin_on_path(folder: Path) -> bool:
-    """Put the shim directory on PATH when it is missing. True when on PATH.
-
-    The command exists to make a launcher callable by name, and a launcher in
-    a directory nothing searches cannot be called by name. Leaving the user to
-    notice the warning and run a second command splits one intention across
-    two steps, so the directory is added here; set_path is idempotent, so a
-    directory already on PATH is left untouched.
-
-    A failed PATH write is reported rather than raised: the launcher has
-    already been created, and turning that success into an error over the
-    second half of the job would only be confusing.
-    """
-    on_path = any(
-        Path(entry).expanduser() == folder
-        for entry in envvars.read_path().split(os.pathsep)
-        if entry
-    )
-    if on_path:
-        return True
-
-    try:
-        expanded, changed = envvars.set_path(str(folder))
-    except OSError as exc:
-        err.print(f"[yellow]could not add {folder} to PATH: {exc}[/yellow]")
-        err.print(f"[dim]run 'envxx set-path {folder}' to add it[/dim]")
-        return False
-
-    if changed:
-        out.print(f"added {expanded} to PATH")
-    return True
-
-
-def _default_label(provider: Provider, resolved: str) -> str:
-    """Shim name when the user gave no version: the minor line for runtimes.
-
-    'envxx python3.10 set-path' and 'envxx python set-path' both end up with a
-    label that survives the next patch release.
-    """
-    if provider.spec.kind != "runtime":
-        return ""
-    parts = resolved.split(".")
-    return ".".join(parts[:2]) if len(parts) >= 2 else resolved
+        @group.command("use")
+        def use_cmd(
+            version: str | None = typer.Argument(
+                None, help="version to put on PATH (default: the newest installed)"
+            ),
+        ) -> None:
+            """Put an installed version's directories on PATH as this tool's commands."""
+            _use_runtime(spec, version)
 
 
 for _spec in tool_specs():
@@ -784,259 +607,226 @@ for _spec in tool_specs():
 
 
 # ---------------------------------------------------------------------------
-# store migration
+# PATH management per runtime
 # ---------------------------------------------------------------------------
-def _migrate_store(path: Path) -> list[tuple[str, str]]:
-    """Move a pre-layout-2 store into runtime/ and app/ once.
+def _active_version(spec: ToolSpec, *, system: bool = False) -> str | None:
+    """Which installed version currently owns this tool's PATH entries.
 
-    Called from startup, so an existing store is converted the first time it
-    is used rather than sitting invisible under the old 'tools/' directory
-    that nothing reads any more.
+    A PATH entry names a concrete version directory, so the active one is
+    whichever version directory is the parent of an envxx-managed entry.
     """
-    if not store.store_needs_migration(path):
-        return []
-    runtime_names = {spec.name for spec in tool_specs() if spec.kind == "runtime"}
-    return store.migrate_layout(path, runtime_names, global_store=store.global_home())
+    entries = _path_entries_for(spec, system=system)
+    if not entries:
+        return None
+    # compare normalized forms: a POSIX entry is written as '$HOME/...' and
+    # the store root is an absolute Windows or POSIX path
+    root = store.tool_dir(spec.name, kind=spec.kind)
+    expanded = envvars._normalized(entries[0])
+    root_text = os.path.normcase(os.path.normpath(str(root)))
+    relative = expanded[len(root_text) + 1:] if expanded != root_text else ""
+    return relative.split(os.sep)[0] or None
 
 
-def _migrate_any_store() -> None:
-    """Convert whichever stores this invocation can see.
-
-    A runtime install may target the project store or the global one, so both
-    are checked; each one records that it is done in its marker file.
-    """
-    seen: set[Path] = set()
-    for candidate in (store.project_store(), store.global_home()):
-        if candidate is None or candidate in seen:
-            continue
-        seen.add(candidate)
-        _migrate_store(candidate)
+def _path_entries_for(spec: ToolSpec, *, system: bool = False) -> list[str]:
+    """The PATH entries envxx manages for this tool, as written."""
+    root = store.tool_dir(spec.name, kind=spec.kind)
+    return [
+        entry
+        for entry in envvars.read_path(system=system).split(os.pathsep)
+        if entry and envvars._under(entry, str(root))
+    ]
 
 
-# ---------------------------------------------------------------------------
-# project environment
-# ---------------------------------------------------------------------------
-def _display_from_cwd(path: Path) -> str:
-    try:
-        return str(path.relative_to(Path.cwd()))
-    except ValueError:
-        return str(path)
+def _deactivate_or_switch(spec: ToolSpec, removed: str) -> None:
+    """After removing the active version, fall back to the newest remaining one."""
+    remaining = [
+        version
+        for version in store.installed_versions(spec.name, kind=spec.kind)
+        if version != removed
+    ]
+    if not remaining:
+        envvars.deactivate_tool_paths(store.tool_dir(spec.name, kind=spec.kind))
+        err.print(f"[dim]{spec.name} is no longer on PATH[/dim]")
+        return
+    newest = max(remaining, key=version_key)
+    _use_runtime(spec, newest, quiet=False)
 
 
-@app.command("init")
-def init_cmd(
-    python: str | None = typer.Option(
-        None, "--python", help="pin the Python version, e.g. 3.11"
-    ),
-    node: str | None = typer.Option(
-        None, "--node", help="pin the Node version, e.g. 22"
-    ),
-    go: str | None = typer.Option(None, "--go", help="pin the Go version, e.g. 1.27"),
-    jdk: str | None = typer.Option(None, "--jdk", help="pin the JDK version, e.g. 21"),
-    rust: str | None = typer.Option(
-        None, "--rust", help="pin the Rust version, e.g. 1.91"
-    ),
-    force: bool = typer.Option(
-        False, "--force", help="overwrite an existing envxx.toml"
-    ),
-) -> None:
-    """Create envxx.toml from version files or explicit --<runtime> flags."""
-    root = project.import_root()
-    overrides = {
-        name: value
-        for name, value in (
-            ("python", python),
-            ("node", node),
-            ("go", go),
-            ("jdk", jdk),
-            ("rust", rust),
+def _use_runtime(spec: ToolSpec, version: str | None, *, quiet: bool = False) -> None:
+    if spec.kind != "runtime":
+        raise UsageError(f"{spec.name} has no PATH entry to manage")
+    if _env_pinned():
+        raise UsageError(
+            "ENVXX_HOME is set; envxx does not change the real PATH while it "
+            "is pinned to a sandbox store"
         )
-        if value is not None
-    }
-    detected = project.import_manifest(root, force=force, overrides=overrides or None)
-    out.print(f"wrote {_display_from_cwd(root / project.MANIFEST_NAME)}")
-    for name in sorted(detected):
-        out.print(f"[dim]{name} {detected[name]}[/dim]")
-    out.print("[dim]next: envxx sync[/dim]")
+    provider = _provider(spec)
+    installed = store.installed_versions(spec.name, kind=spec.kind)
+    if not installed:
+        raise UsageError(
+            f"no {spec.name} versions installed; run 'envxx {spec.name} install'"
+        )
+    resolved = (
+        best_match(installed, version) if version else max(installed, key=version_key)
+    )
+    if not resolved:
+        raise UsageError(f"{spec.name} {version} is not installed")
+
+    directories = provider.path_directories(resolved)
+    root = store.tool_dir(spec.name, kind=spec.kind)
+    changed = envvars.activate_tool_paths(root, directories)
+    if quiet and not changed:
+        return
+    if changed:
+        joined = ", ".join(store.display_path(path) for path in directories)
+        out.print(f"{spec.name} {resolved} is now on PATH ({joined})")
+        _remind_new_shell()
+    else:
+        out.print(f"{spec.name} {resolved} is already on PATH")
 
 
-@app.command("sync")
-def sync_cmd(
-    locked: bool = typer.Option(
-        False, "--locked", help="use envxx.lock exactly and fail on drift"
+@app.command("env")
+def env_cmd(
+    user: bool = typer.Option(
+        False, "--user", "-u", help="the current user's environment (the default)"
     ),
-    offline: bool = typer.Option(
-        False, "--offline", help="use only archives already in downloads/"
-    ),
-    update: bool = typer.Option(
-        False, "--update", "-U", help="resolve the newest matching runtimes"
-    ),
-    import_: bool = typer.Option(
+    system: bool = typer.Option(
         False,
-        "--import",
-        help="create envxx.toml from .python-version, .nvmrc, go.mod and friends",
-    ),
-    force: bool = typer.Option(
-        False, "--force", help="overwrite envxx.toml when used with --import"
-    ),
-) -> None:
-    """Install the runtimes and native dependencies declared in envxx.toml."""
-    if locked and update:
-        raise UsageError("--locked and --update cannot be combined")
-    root = project.find_project()
-    if import_:
-        if root is None:
-            root = project.import_root()
-        detected = project.import_manifest(root, force=force)
-        out.print(f"wrote {_display_from_cwd(root / project.MANIFEST_NAME)}")
-        for name in sorted(detected):
-            out.print(f"[dim]{name} {detected[name]}[/dim]")
-    elif root is None:
-        raise UsageError("no envxx.toml found; run 'envxx sync --import' or create one")
-
-    versions = project.sync(root, locked=locked, offline=offline, update=update)
-    for name in sorted(versions):
-        out.print(f"{name} {versions[name]}")
-    out.print("[dim]project environment ready[/dim]")
-
-
-@app.command("lock")
-def lock_cmd(
-    update: bool = typer.Option(
-        False, "--update", "-U", help="ask the catalogue instead of cached archives"
-    ),
-    offline: bool = typer.Option(
-        False, "--offline", help="use only archives already in downloads/"
+        "--system",
+        "--sys",
+        "-s",
+        help="the machine-wide environment (needs admin to change, not to read)",
     ),
 ) -> None:
-    """Resolve envxx.toml and write runtime and native-lock references."""
-    if update and offline:
-        raise UsageError("--update and --offline cannot be combined")
-    root = project.find_project()
-    if root is None:
-        raise UsageError("no envxx.toml found")
-    versions = project.lock_project(root, update=update, offline=offline)
-    out.print(f"wrote {_display_from_cwd(root / project.LOCK_NAME)}")
-    for name in sorted(versions):
-        out.print(f"{name} {versions[name]}")
+    """List the user or system environment variables."""
+    del user  # accepted for symmetry; the user scope is already the default
+    _print_environment(system=system)
 
 
-@app.command("status")
-def status_cmd(
-    json_output: bool = typer.Option(
-        False, "--json", help="print a machine-readable summary"
-    ),
-) -> None:
-    """Show requested, locked and installed runtimes and dependencies."""
-    root = project.find_project()
-    if root is None:
-        raise UsageError("no envxx.toml found")
-    manifest = project.load_manifest(root)
-    rows, ok = project.status(root)
-    package_rows, packages_ok = deps.status(root, manifest, project.load_packages(root))
-    if json_output:
-        typer.echo(
-            json.dumps(
-                {
-                    "root": str(root),
-                    "runtimes": rows,
-                    "dependencies": package_rows,
-                    "ok": ok and packages_ok,
-                },
-                ensure_ascii=False,
-            )
-        )
-        if not ok or not packages_ok:
-            raise _ExitCode(1)
+def _print_environment(*, system: bool) -> None:
+    if system and not envvars.supports_system_scope():
+        raise UsageError("system scope is not supported on this platform")
+    scope = "system" if system else "user"
+    values = sorted(envvars.list_env(system=system), key=lambda item: item[0].upper())
+    if not values:
+        err.print(f"[dim]no {scope} environment variables[/dim]")
         return
 
-    table = Table(title=f"{root.name} environment", header_style="bold")
-    for column in ("tool", "requested", "locked", "project", "global", "state"):
-        table.add_column(column)
-    for row in rows:
-        table.add_row(
-            row["tool"],
-            row["requested"],
-            row["locked"],
-            row["project"],
-            row["global"],
-            row["state"],
-        )
+    table = Table(title=f"{scope} environment", header_style="bold")
+    table.add_column("name", no_wrap=True)
+    table.add_column("value")
+    for name, value in values:
+        table.add_row(name, value)
     out.print(table)
 
-    if package_rows:
-        package_table = Table(title="dependencies", header_style="bold")
-        for column in ("tool", "manager", "file", "state"):
-            package_table.add_column(column)
-        for row in package_rows:
-            package_table.add_row(
-                row["tool"], row["manager"], row["file"], row["state"]
-            )
-        out.print(package_table)
 
-    if not ok or not packages_ok:
-        raise _ExitCode(1)
-
-
-@app.command(
-    "exec",
-    context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
-)
-def exec_cmd(
-    ctx: typer.Context,
-    offline: bool = typer.Option(
-        False, "--offline", help="use only installed or downloaded runtimes"
+@app.command("path")
+def path_cmd(
+    system: bool = typer.Option(
+        False,
+        "--system",
+        "--sys",
+        "-s",
+        help="inspect the machine-wide PATH (needs admin to change, not to read)",
+    ),
+    sync: bool = typer.Option(
+        False, "--sync", help="rebuild the PATH entries from what is installed"
+    ),
+    remove_all: bool = typer.Option(
+        False, "--remove-all", help="take every envxx-managed directory off PATH"
+    ),
+    clean: bool = typer.Option(
+        False, "--clean", help="remove the ~/.envxx/bin launchers left by 2.x"
     ),
 ) -> None:
-    """Run a command with the project's runtimes first on PATH."""
-    args = list(ctx.args)
-    if args and args[0] == "--":
-        args = args[1:]
-    if not args:
-        raise UsageError("usage: envxx exec [--] <command> [args...]")
-    root = project.find_project()
-    if root is None:
-        raise UsageError("no envxx.toml found")
-    raise _ExitCode(project.run_in_project(root, args, offline=offline))
-
-
-@app.command("task")
-def task_cmd(
-    name: str | None = typer.Argument(None, help="task name; omit to list them"),
-    offline: bool = typer.Option(
-        False, "--offline", help="use only installed or downloaded runtimes"
-    ),
-) -> None:
-    """Run a declared task, or list the tasks when no name is given."""
-    root = project.find_project()
-    if root is None:
-        raise UsageError("no envxx.toml found")
-    if name is None:
-        manifest = project.load_manifest(root)
-        if not manifest.tasks:
-            out.print("[dim]no tasks declared in envxx.toml[/dim]")
-            return
-        table = Table(title=f"{root.name} tasks", header_style="bold")
-        table.add_column("task")
-        table.add_column("command")
-        for task_name in sorted(manifest.tasks):
-            table.add_row(task_name, manifest.tasks[task_name]["cmd"])
-        out.print(table)
+    """Show or repair the directories envxx keeps on PATH."""
+    if clean:
+        removed = envvars.clean_legacy_bin()
+        if removed:
+            for item in removed:
+                out.print(f"removed {store.display_path(Path(item))}")
+            _remind_new_shell()
+        else:
+            err.print("[dim]nothing left over from the old bin directory[/dim]")
         return
-    raise _ExitCode(project.run_task(root, name, offline=offline))
+
+    if remove_all:
+        removed = 0
+        for spec in tool_specs():
+            if spec.kind != "runtime" or spec.installer:
+                continue
+            root = store.tool_dir(spec.name, kind=spec.kind)
+            if envvars.deactivate_tool_paths(root):
+                removed += 1
+        if removed:
+            out.print("envxx-managed directories removed from PATH")
+            _remind_new_shell()
+        else:
+            err.print("[dim]envxx has no directories on PATH[/dim]")
+        return
+
+    if sync:
+        if _env_pinned():
+            raise UsageError("ENVXX_HOME is set; refusing to change the real PATH")
+        restored = 0
+        for spec in tool_specs():
+            if spec.kind != "runtime" or spec.installer:
+                continue
+            active = _active_version(spec)
+            installed = store.installed_versions(spec.name, kind=spec.kind)
+            if active is not None or not installed:
+                continue
+            _use_runtime(spec, None)
+            restored += 1
+        if not restored:
+            err.print("[dim]every installed runtime is already on PATH[/dim]")
+        return
+
+    _print_path_table(system=system)
 
 
-@app.command("shell")
-def shell_cmd(
-    offline: bool = typer.Option(
-        False, "--offline", help="use only installed or downloaded runtimes"
-    ),
-) -> None:
-    """Start an interactive shell in this project's environment."""
-    root = project.find_project()
-    if root is None:
-        raise UsageError("no envxx.toml found")
-    raise _ExitCode(project.run_shell(root, offline=offline))
+def _managed_owner(entry: str) -> str:
+    """'python 3.11.18' when a PATH entry belongs to an envxx runtime."""
+    path = envvars._normalized(entry)
+    for spec in tool_specs():
+        if spec.kind != "runtime" or spec.installer:
+            continue
+        root = envvars._normalized(str(store.tool_dir(spec.name, kind=spec.kind)))
+        if path == root or path.startswith(root + os.sep):
+            version = path[len(root) + 1:].split(os.sep)[0] if path != root else ""
+            return f"{spec.name} {version}".strip()
+    return ""
+
+
+def _print_path_table(*, system: bool) -> None:
+    if system and not envvars.supports_system_scope():
+        raise UsageError("system scope is not supported on this platform")
+    scope = "system" if system else "user"
+    # Windows can hand over the whole PATH value; on POSIX the shell builds
+    # it at startup, so only the directories envxx wrote are knowable.
+    entries = envvars.read_path(system=system).split(os.pathsep)
+    entries = [entry for entry in entries if entry]
+
+    title = f"{scope} PATH" if envvars.is_windows() else f"{scope} PATH (envxx-managed entries)"
+    table = Table(title=title, header_style="bold")
+    table.add_column("directory")
+    table.add_column("managed by")
+
+    for entry in entries:
+        # display the entry as the user wrote it; _normalized lowercases on
+        # Windows, which is right for comparison and wrong for a path shown
+        shown = Path(os.path.expandvars(os.path.expanduser(entry)))
+        table.add_row(store.display_path(shown), _managed_owner(entry))
+
+    if not entries:
+        err.print(f"[dim]the {scope} PATH is empty[/dim]")
+        if not system and _env_pinned():
+            err.print("[dim](ENVXX_HOME is set, so PATH is left alone)[/dim]")
+        return
+    out.print(table)
+    if not envvars.is_windows():
+        err.print("[dim]the rest of PATH lives in the shell, not in the rc block[/dim]")
+    _remind_new_shell()
 
 
 # ---------------------------------------------------------------------------
@@ -1187,18 +977,6 @@ def unset_path_cmd(
     )
 
 
-def _shim_target(path: Path) -> str:
-    """The executable a shim points at, as an absolute path.
-
-    The stored value is relative so the store can move; what the user needs
-    to see is the file the command will actually run.
-    """
-    relative = shims.target_of(path)
-    if not relative:
-        return ""
-    return str((path.parent / relative).resolve())
-
-
 def _remind_new_shell() -> None:
     """Explain what it takes for the new value to be visible.
 
@@ -1317,45 +1095,24 @@ def self_update_cmd(
         out.print(f"[green]updated[/green] envxx to {installed or latest}")
 
 
-@app.command("bin")
-def bin_cmd() -> None:
-    """List the launcher shims in the bin directory and how to put them on PATH."""
-    found = shims.existing()
-    folder = shims.shim_dir()
+# ---------------------------------------------------------------------------
+# store migration
+# ---------------------------------------------------------------------------
+def _migrate_store(path: Path) -> list[tuple[str, str]]:
+    """Move a pre-layout-2 store into runtime/ and app/ once.
 
-    if not found:
-        err.print("[dim]no shims yet; 'envxx <tool> set-path' creates one[/dim]")
-        return
+    Called from startup, so an existing store is converted the first time it
+    is used rather than sitting invisible under the old 'tools/' directory
+    that nothing reads any more.
+    """
+    if not store.store_needs_migration(path):
+        return []
+    runtime_names = {spec.name for spec in tool_specs() if spec.kind == "runtime"}
+    return store.migrate_layout(path, runtime_names)
 
-    # a command has one file per platform convention (bat and cmd on
-    # Windows); listing both rows would read as two separate commands
-    grouped: dict[str, list[Path]] = {}
-    for path in found:
-        grouped.setdefault(path.stem, []).append(path)
 
-    # Plain lines, not a rich table: a table is laid out to the terminal
-    # width and truncates a long path, which is the one thing the reader
-    # needs whole. Two aligned columns still read fine.
-    table = Table(title="envxx bin", header_style="bold", box=None, pad_edge=False)
-    table.add_column("command", no_wrap=True)
-    table.add_column("runs", no_wrap=True)
-    for name in sorted(grouped):
-        table.add_row(name, _shim_target(grouped[name][0]))
-    # a Console wider than any terminal: rich shrinks a table to the output
-    # width, and a path cut in half is exactly what the reader cannot use
-    wide = Console(width=max(200, shutil.get_terminal_size().columns))
-    wide.print(table)
-
-    on_path = any(
-        Path(entry).expanduser() == folder
-        for entry in envvars.read_path().split(os.pathsep)
-        if entry
-    )
-    if not on_path:
-        err.print(
-            f"[dim]{folder} is not on PATH; "
-            f"run 'envxx set-path {folder}' to add it[/dim]"
-        )
+def _migrate_any_store() -> None:
+    _migrate_store(store.global_home())
 
 
 # ---------------------------------------------------------------------------
@@ -1391,7 +1148,7 @@ def _silence_streams() -> None:
 # would be read as part of the answer. 'self-update' is excluded because it
 # has just said the same thing, at length.
 _NO_NOTICE_COMMANDS = ("--version", "-V", "--help", "-h")
-_MACHINE_READ_COMMANDS = ("where", "bin", "self-update")
+_MACHINE_READ_COMMANDS = ("where", "path", "self-update")
 
 
 def _print_update_notice(argv: list[str]) -> None:
@@ -1404,6 +1161,9 @@ def _print_update_notice(argv: list[str]) -> None:
     if not argv:
         return
     if argv[0] in _NO_NOTICE_COMMANDS or argv[0] in _MACHINE_READ_COMMANDS:
+        return
+    # '<tool> where' / '<tool> path' produce output that is copied verbatim
+    if len(argv) > 1 and argv[1] in _MACHINE_READ_COMMANDS:
         return
     message = selfupdate.notice()
     if message:
@@ -1435,25 +1195,17 @@ def main(argv: list[str] | None = None) -> int:
     except OSError:
         pass
 
+    # 2.x put launchers in ~/.envxx/bin; that directory and its PATH entry
+    # are dead weight now, and the entry would shadow the runtime directories
+    # envxx manages. Every start clears it, so an upgrade needs no extra step.
+    try:
+        envvars.clean_legacy_bin()
+    except OSError:
+        pass
+
     try:
         if argv:
-            # 'envxx -g node22 x.js' and 'envxx node22 -g x.js' both mean "use
-            # the global copy". Only the first argument position is checked:
-            # past it, '-g' belongs to the tool (node -g, python -g are real
-            # flags), and rewriting arguments the user meant to pass through
-            # would break those.
-            global_ = False
-            if argv[0] in ("-g", "--global"):
-                global_ = True
-                argv = argv[1:]
-            if not argv:
-                raise UsageError("usage: envxx [-g] <tool>[@version] [args...]")
-
             token, rest = argv[0], argv[1:]
-            if rest and rest[0] in ("-g", "--global"):
-                global_ = True
-                rest = rest[1:]
-                argv = [token, *rest]
             spec = _find_spec(token)
             # 'node -v' passes a flag, so it means "execute", not "manage";
             # bare 'node', 'node list' and 'node --help' belong to envxx.
@@ -1463,7 +1215,19 @@ def main(argv: list[str] | None = None) -> int:
                 and rest[0].startswith("-")
                 and rest[0] not in ("-h", "--help")
             )
-            bare_app_run = spec is not None and spec.kind == "app" and not rest
+            bare_app_run = (
+                spec is not None
+                and spec.kind == "app"
+                and not spec.installer
+                and not rest
+            )
+            # an installer has nothing to run; say what to do instead of
+            # printing a command list with no runnable entry on it
+            if spec is not None and spec.installer and not rest:
+                raise UsageError(
+                    f"{spec.name} is an installer; run "
+                    f"'envxx {spec.name} install' to download it"
+                )
 
             # 'python3.12 install' spells a command and a version in one word.
             # Treat it as 'python install 3.12' rather than as Python being
@@ -1485,12 +1249,7 @@ def main(argv: list[str] | None = None) -> int:
                 or bare_app_run
             )
             if should_run:
-                return _dispatch_run(token, rest, global_=global_)
-            # A manage command is parsed by Typer, not here, so the flag has
-            # to be put back into argv: '-g node list' must reach
-            # 'node list -g' instead of being silently dropped.
-            if global_ and spec is not None and rest and rest[0] in GLOBAL_COMMANDS:
-                argv = [argv[0], argv[1], "-g", *argv[2:]]
+                return _dispatch_run(token, rest)
         app(args=argv, standalone_mode=False)
         _print_update_notice(argv)
         return 0

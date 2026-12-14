@@ -1,9 +1,5 @@
 from __future__ import annotations
 
-from pathlib import Path
-
-import pytest
-
 from envxx import store
 from envxx.install import _cache_name
 
@@ -111,17 +107,17 @@ def test_install_reuses_a_cached_python_archive(tmp_path, monkeypatch):
         monkeypatch.setattr(http, attribute, no_network)
 
     provider = PythonProvider(Platform("windows", "x64"))
-    target = install(provider, "3.10.22", scope="global", quiet=True)
+    target = install(provider, "3.10.22", quiet=True)
 
     assert (target / "python.exe").is_file()
-    assert target == store.global_home() / "runtime" / "python" / "3.10.22"
+    assert target == store.version_dir("python", "3.10.22", kind="runtime")
 
 
 def test_install_replaces_a_directory_that_has_no_entrypoint(monkeypatch):
     # an interrupted install leaves the version dir behind with nothing in it;
     # trusting the directory would make the broken state permanent
     provider = _FakePython()
-    root = store.version_dir("python", "3.11.18", kind="runtime", scoped=False)
+    root = store.version_dir("python", "3.11.18", kind="runtime")
     root.mkdir(parents=True)
     assert root.is_dir() and not (root / "python.exe").exists()
 
@@ -133,7 +129,7 @@ def test_install_replaces_a_directory_that_has_no_entrypoint(monkeypatch):
 
 def test_install_skips_a_complete_directory(monkeypatch):
     provider = _FakePython()
-    root = store.version_dir("python", "3.11.18", kind="runtime", scoped=False)
+    root = store.version_dir("python", "3.11.18", kind="runtime")
     root.mkdir(parents=True)
     (root / "python.exe").write_bytes(b"already here")
 
@@ -147,7 +143,7 @@ def test_install_skips_a_complete_directory(monkeypatch):
 def test_install_replaces_a_directory_whose_entrypoint_is_missing(monkeypatch):
     # the directory looks populated but the launcher is gone
     provider = _FakePython()
-    root = store.version_dir("python", "3.11.18", kind="runtime", scoped=False)
+    root = store.version_dir("python", "3.11.18", kind="runtime")
     (root / "Lib").mkdir(parents=True)
 
     result = _install_with_fake(monkeypatch, provider)
@@ -162,7 +158,7 @@ def test_remove_version_clears_read_only_files(tmp_path, monkeypatch):
     import os
 
     monkeypatch.setenv(store.HOME_ENV, str(tmp_path / "home"))
-    root = store.version_dir("python", "3.11.18", kind="runtime", scoped=False)
+    root = store.version_dir("python", "3.11.18", kind="runtime")
     (root / "bin").mkdir(parents=True)
     locked = root / "bin" / "stale.dll"
     locked.write_bytes(b"x")
@@ -171,3 +167,34 @@ def test_remove_version_clears_read_only_files(tmp_path, monkeypatch):
     store.remove_version("python", "3.11.18", kind="runtime")
 
     assert not root.exists()
+
+
+# -- installers keep the publisher's name ------------------------------------
+def test_an_installer_download_keeps_the_original_file_name(tmp_path, monkeypatch):
+    from envxx import http
+    from envxx.install import install
+    from envxx.platforms import Platform
+    from envxx.providers.git_provider import GitProvider
+
+    monkeypatch.setenv(store.HOME_ENV, str(tmp_path / "home"))
+    monkeypatch.setattr(
+        "envxx.http.get_json",
+        lambda *a, **k: {"assets": [], "tag_name": "v2.56.1.windows.1"},
+    )
+    seen = {}
+
+    def fake_download(url, dest, expected=None, show_progress=True, resume=True, ref=None):
+        seen["url"] = url
+        seen["ref"] = ref
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(b"MZ")
+        return dest
+
+    monkeypatch.setattr(http, "download", fake_download)
+    monkeypatch.setattr("envxx.install.launch_installer", lambda path, quiet: False)
+
+    path = install(GitProvider(Platform("windows", "x64")), "2.56.1.windows.1", quiet=True)
+
+    assert path.name == "Git-2.56.1-64-bit.exe"
+    # the mirror indexes this release by its display name
+    assert seen["ref"] == "Git for Windows v2.56.1.windows.1"

@@ -1,18 +1,19 @@
-"""Shims and persistent environment variables.
+"""Persistent environment variables and PATH entries.
 
 Both modules touch state outside the store (PATH, the registry, shell rc
 files), so these tests substitute the platform layer rather than the store:
 what matters is the decision the code makes, not that Windows really wrote a
-registry key.
+registry key. tests/conftest.py already keeps every write inside tmp_path.
 """
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 
 import pytest
 
-from envxx import envvars, shims, store
+from envxx import envvars, store
 from envxx.errors import UsageError
 
 
@@ -21,6 +22,37 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setenv(store.HOME_ENV, str(tmp_path / "home"))
     store.ensure_dirs()
     return tmp_path / "home"
+
+
+@pytest.fixture
+def posix(tmp_path, monkeypatch):
+    """A shell rc file this test owns, and a forward-slash home."""
+    monkeypatch.setattr(envvars, "is_windows", lambda: False)
+    monkeypatch.setattr(envvars, "_expand", lambda value: value)
+    rc = tmp_path / "shellrc"
+    monkeypatch.setattr(envvars, "_shell_rc_files", lambda: [rc])
+    monkeypatch.setattr(envvars, "_rc_file_for_write", lambda: rc)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "user"))
+    return rc
+
+
+@pytest.fixture
+def windows(tmp_path, monkeypatch):
+    """In-memory registry value, so a test can read back what was written."""
+    values: dict[str, str] = {}
+    monkeypatch.setattr(envvars, "is_windows", lambda: True)
+    monkeypatch.setattr(envvars, "_win_read", lambda name, system=False: values.get(name))
+    monkeypatch.setattr(
+        envvars, "_win_list", lambda system=False: list(values.items())
+    )
+    monkeypatch.setattr(
+        envvars, "_win_write", lambda name, value, system: values.__setitem__(name, value)
+    )
+    monkeypatch.setattr(
+        envvars, "_win_delete", lambda name, system: values.pop(name, None) is not None
+    )
+    monkeypatch.setattr(envvars, "_win_broadcast", lambda: None)
+    return values
 
 
 # -- relative paths ----------------------------------------------------------
@@ -36,15 +68,6 @@ def test_an_absolute_directory_is_left_alone(tmp_path):
     assert envvars._expand(str(absolute)) == str(absolute)
 
 
-def test_a_home_relative_directory_is_expanded(tmp_path, monkeypatch):
-    # expanduser() reads USERPROFILE on Windows and HOME elsewhere; patching
-    # the function keeps the test independent of which one this machine uses
-    monkeypatch.setattr(
-        Path, "expanduser", lambda self: tmp_path / self.name if str(self).startswith("~") else self
-    )
-    assert envvars._expand("~/bin") == str(tmp_path / "bin")
-
-
 # -- refusing to replace PATH ------------------------------------------------
 def test_set_env_refuses_to_replace_path():
     """A wholesale PATH replacement silently drops every existing entry."""
@@ -57,494 +80,318 @@ def test_set_env_refuses_path_in_any_case():
         envvars.set_env("Path", "C:/only/this")
 
 
-def test_unset_env_removes_a_variable(monkeypatch, capsys):
-    from envxx.cli import main
-
-    calls = []
-    monkeypatch.setattr(
-        "envxx.cli.envvars.unset_env",
-        lambda name, system=False: calls.append((name, system)) or True,
-    )
-    monkeypatch.setattr("envxx.cli._remind_new_shell", lambda: None)
-
-    assert main(["unset-env", "FOO"]) == 0
-    assert calls == [("FOO", False)]
-    assert "unset FOO" in capsys.readouterr().out
+# -- Windows -----------------------------------------------------------------
+def test_windows_set_env_returns_the_previous_value(windows):
+    assert envvars.set_env("FOO", "one") is None
+    assert envvars.read_env("FOO") == "one"
+    assert envvars.set_env("FOO", "two") == "one"
+    assert envvars.read_env("FOO") == "two"
 
 
-def test_unset_env_dry_run_writes_nothing(monkeypatch, capsys):
-    from envxx.cli import main
-
-    calls = []
-    monkeypatch.setattr(
-        "envxx.cli.envvars.unset_env",
-        lambda name, system=False: calls.append(name) or True,
-    )
-
-    assert main(["unset-env", "FOO", "--dry-run"]) == 0
-    assert calls == []
-    assert "would unset FOO" in capsys.readouterr().out
+def test_windows_unset_env_removes_only_what_is_there(windows):
+    envvars.set_env("FOO", "one")
+    assert envvars.unset_env("FOO") is True
+    assert envvars.read_env("FOO") is None
+    assert envvars.unset_env("FOO") is False
 
 
-def test_unset_env_needs_a_name(capsys):
-    from envxx.cli import main
-
-    assert main(["unset-env"]) == 1
-    assert _unwrapped("usage: envxx unset-env") in _unwrapped(
-        capsys.readouterr().err
-    )
+def test_windows_set_path_prepends(windows):
+    windows["PATH"] = r"C:\existing"
+    envvars.set_path(r"C:\new")
+    assert windows["PATH"].split(os.pathsep)[0] == r"C:\new"
 
 
-# -- backups -----------------------------------------------------------------
-def test_every_write_records_the_previous_value(home, monkeypatch):
-    monkeypatch.setattr(envvars, "_win_write", lambda n, v, s: None)
-    monkeypatch.setattr(envvars, "_win_broadcast", lambda: None)
-    monkeypatch.setattr(envvars, "_win_read", lambda n, s=False: "before")
-    monkeypatch.setattr(envvars, "is_windows", lambda: True)
+def test_windows_set_path_append_puts_it_last(windows):
+    windows["PATH"] = r"C:\existing"
+    envvars.set_path(r"C:\new", append=True)
+    assert windows["PATH"].split(os.pathsep)[-1] == r"C:\new"
 
-    envvars.set_env("FOO", "after")
 
+def test_re_adding_does_not_reorder(windows):
+    target = r"C:\mine"
+    windows["PATH"] = os.pathsep.join([r"C:\a", target])
+
+    expanded, changed = envvars.set_path(target)
+
+    assert changed is False
+    assert expanded == target
+    assert windows["PATH"] == os.pathsep.join([r"C:\a", target])
+
+
+def test_windows_remove_path_matches_case_insensitively(windows):
+    windows["PATH"] = os.pathsep.join([r"C:\Tools", r"C:\Windows"])
+    assert envvars.remove_path(r"c:\tools") is True
+    assert windows["PATH"] == r"C:\Windows"
+
+
+# -- POSIX -------------------------------------------------------------------
+def test_posix_set_env_round_trips(posix):
+    assert envvars.set_env("FOO", "plain") is None
+    assert envvars.read_env("FOO") == "plain"
+    assert envvars.set_env("FOO", "other") == "plain"
+    assert envvars.read_env("FOO") == "other"
+
+
+def test_posix_set_env_keeps_other_variables(posix):
+    envvars.set_env("FOO", "1")
+    envvars.set_env("BAR", "2")
+    assert envvars.read_env("FOO") == "1"
+    assert envvars.read_env("BAR") == "2"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        r"C:\Users\mikigo",
+        r"a\1b",
+        r"a\U1234",
+        'he said "hi"',
+        "cost $HOME",
+        "back`tick",
+        "two words",
+    ],
+)
+def test_posix_values_survive_escaping(posix, value):
+    """A value written once must read back exactly, and rewriting it must not
+    crash on regex escapes ('\\1', '\\U') or lose shell quoting."""
+    envvars.set_env("X", value)
+    assert envvars.read_env("X") == value
+    # the second write replaces the block rather than appending to it
+    assert envvars.set_env("X", value) == value
+    assert envvars.read_env("X") == value
+    assert posix.read_text(encoding="utf-8").count("# >>> envxx: X >>>") == 1
+
+
+def test_posix_unset_env_removes_the_block(posix):
+    envvars.set_env("FOO", "one")
+    assert envvars.unset_env("FOO") is True
+    assert envvars.read_env("FOO") is None
+    assert "# >>> envxx: FOO >>>" not in posix.read_text(encoding="utf-8")
+
+
+def test_posix_unset_env_of_a_missing_variable_writes_no_backup(posix, monkeypatch):
+    monkeypatch.setattr(envvars, "_snapshot", lambda *a, **k: pytest.fail("snapshot"))
+    assert envvars.unset_env("NOPE") is False
+
+
+def test_posix_set_path_prepends(posix):
+    envvars.set_path("/opt/a")
+    envvars.set_path("/opt/b")
+    assert envvars.read_path().split(os.pathsep) == ["/opt/b", "/opt/a"]
+
+
+def test_posix_set_path_append_puts_it_last(posix):
+    envvars.set_path("/opt/a")
+    envvars.set_path("/opt/b", append=True)
+    assert envvars.read_path().split(os.pathsep) == ["/opt/a", "/opt/b"]
+
+
+def test_posix_remove_path_removes_the_entry(posix):
+    envvars.set_path("/opt/a")
+    envvars.set_path("/opt/b")
+    assert envvars.remove_path("/opt/a") is True
+    assert envvars.read_path().split(os.pathsep) == ["/opt/b"]
+    assert envvars.remove_path("/opt/a") is False
+
+
+def test_posix_re_adding_does_not_reorder(posix):
+    envvars.set_path("/opt/a")
+    envvars.set_path("/opt/b")
+    expanded, changed = envvars.set_path("/opt/a")
+    assert changed is False
+    assert expanded == "/opt/a"
+    assert envvars.read_path().split(os.pathsep) == ["/opt/b", "/opt/a"]
+
+
+def test_posix_entries_below_home_use_a_variable(posix, tmp_path):
+    """The store can move with the home directory; a literal path would not."""
+    target = tmp_path / "user" / ".envxx" / "runtime" / "python" / "3.11.18" / "bin"
+    envvars.set_path(str(target))
+    body = posix.read_text(encoding="utf-8")
+    assert "$HOME/.envxx/runtime/python/3.11.18/bin" in body
+
+
+def test_posix_backups_are_written(posix, home):
+    envvars.set_env("FOO", "one")
     saved = envvars.backups()
-    assert len(saved) == 1
-    import json
-
+    assert saved
     data = json.loads(saved[0].read_text(encoding="utf-8"))
     assert data["name"] == "FOO"
-    assert data["previous"] == "before"
 
 
-# -- shims -------------------------------------------------------------------
-class _StubProvider:
-    class spec:
-        name = "python"
-        kind = "runtime"
-
-
-def _fake_target(monkeypatch, exe: Path):
-    monkeypatch.setattr(
-        shims, "_target_command", lambda provider, version: (exe, [])
-    )
-
-
+# -- activating a runtime ----------------------------------------------------
 @pytest.fixture
-def on_windows(monkeypatch):
-    """Pin the shim format regardless of the host running the tests.
+def live_store(tmp_path, monkeypatch):
+    """A store at the default location, so PATH writes are not suppressed.
 
-    shims.create branches on the host platform. A test that assumes the
-    Windows form without saying so passes locally and fails on the Ubuntu
-    runner, which is exactly how this suite broke once.
+    ENVXX_HOME doubles as the test sandbox and as 'do not touch the real
+    PATH', so the activation tests move the home directory instead.
     """
-    monkeypatch.setattr(shims, "_is_windows", lambda: True)
+    user = tmp_path / "user"
+    user.mkdir()
+    monkeypatch.delenv(store.HOME_ENV, raising=False)
+    monkeypatch.setattr(store.Path, "home", classmethod(lambda cls: user))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: user))
+    return user / ".envxx"
 
 
-@pytest.fixture
-def on_posix(monkeypatch):
-    monkeypatch.setattr(shims, "_is_windows", lambda: False)
+def _runtime_dirs(home: Path, tool: str, version: str, *subdirs: str) -> list[Path]:
+    root = home / "runtime" / tool / version
+    dirs = [root]
+    dirs.extend(root / sub for sub in subdirs)
+    return dirs
 
 
-def test_shim_dir_is_always_the_global_store(home):
-    """PATH belongs to the machine, so a project store never gets a bin/."""
-    assert shims.shim_dir() == store.global_home() / "bin"
+def test_activate_puts_the_version_first(windows, live_store):
+    dirs = _runtime_dirs(live_store, "python", "3.11.18", "Scripts")
+    windows["PATH"] = r"C:\Windows"
+
+    assert envvars.activate_tool_paths(live_store / "runtime" / "python", dirs) is True
+
+    entries = windows["PATH"].split(os.pathsep)
+    assert entries[:2] == [str(dirs[0]), str(dirs[1])]
+    assert entries[-1] == r"C:\Windows"
 
 
-def test_a_posix_shim_execs_relative_to_itself(home, on_posix, monkeypatch):
-    """The shell form must be covered on every host, not only on Linux."""
-    exe = store.version_dir("python", "3.12.16", kind="runtime", scoped=False)
-    exe = exe / "bin" / "python3"
-    exe.parent.mkdir(parents=True)
-    exe.write_text("")
-    _fake_target(monkeypatch, exe)
-    monkeypatch.setattr(envvars, "is_windows", lambda: False)
+def test_activate_replaces_an_older_version_of_the_same_tool(windows, live_store):
+    """Installing 3.11 after 3.10 must not leave two pythons on PATH."""
+    old = _runtime_dirs(live_store, "python", "3.10.22", "Scripts")
+    windows["PATH"] = os.pathsep.join(str(p) for p in old)
+    new = _runtime_dirs(live_store, "python", "3.11.18", "Scripts")
 
-    written = shims.create(_StubProvider(), "3.12.16", label="3.12")
+    envvars.activate_tool_paths(live_store / "runtime" / "python", new)
 
-    path = written[0]
-    assert path.name == "python3.12"
-    body = path.read_text(encoding="utf-8")
-    assert shims.SH_MARKER in body
-    # relative, so moving the whole store keeps the shim working
-    assert "$(dirname \"$0\")/" in body
-    assert str(exe) not in body
-    # the executable bit only exists on a POSIX filesystem; the shell form is
-    # still worth checking on Windows, where chmod cannot express it
-    if os.name != "nt":
-        assert path.stat().st_mode & 0o111
+    entries = windows["PATH"].split(os.pathsep)
+    assert str(old[0]) not in entries
+    assert str(old[1]) not in entries
+    assert str(new[0]) in entries
 
 
-def test_a_windows_shim_is_an_exe_carrying_a_relative_target(home, monkeypatch, on_windows):
-    """A .bat would lose quoting; the exe launcher keeps argv intact."""
-    exe = store.version_dir("python", "3.12.16", kind="runtime", scoped=False)
-    exe = exe / "python.exe"
-    exe.parent.mkdir(parents=True)
-    exe.write_text("")
-    _fake_target(monkeypatch, exe)
+def test_activate_leaves_other_tools_alone(windows, live_store):
+    rust = _runtime_dirs(live_store, "rust", "1.100.1", "bin")
+    windows["PATH"] = os.pathsep.join(str(p) for p in rust)
 
-    written = shims.create(_StubProvider(), "3.12.16", label="3.12")
-
-    assert [p.name for p in written] == ["python3.12.exe"]
-    data = written[0].read_bytes()
-    # the launcher is our binary with the path appended after the PE image
-    assert data.startswith(b"MZ")
-    marker = b"@@ENVXX-TARGET@@"
-    # the marker also appears as a compiled-in string literal inside the PE
-    # image, so the trailer is the last occurrence, not the first
-    offset = data.rindex(marker) + len(marker)
-    stored = data[offset:].split(b"\n", 1)[0].decode()
-    assert "12.16" in stored
-    assert ":" not in stored, "the stored target must be relative, not absolute"
-    assert not stored.startswith("/"), "a rooted path would not survive a move"
-
-
-def test_the_shim_is_named_after_the_requested_line(home, monkeypatch, on_windows):
-    """python3.10, not the resolved python3.10.22: a patch release must not
-    orphan the command."""
-    exe = store.version_dir("python", "3.10.22", kind="runtime", scoped=False)
-    exe = exe / "python.exe"
-    exe.parent.mkdir(parents=True)
-    exe.write_text("")
-    _fake_target(monkeypatch, exe)
-
-    written = shims.create(_StubProvider(), "3.10.22", label="3.10")
-
-    assert all("3.10.22" not in p.name for p in written)
-    assert "python3.10" in written[0].name
-
-
-def test_remove_deletes_only_envxx_shims(home, monkeypatch, on_windows):
-    exe = store.version_dir("python", "3.12.16", kind="runtime", scoped=False)
-    exe = exe / "python.exe"
-    exe.parent.mkdir(parents=True)
-    exe.write_text("")
-    _fake_target(monkeypatch, exe)
-    shims.create(_StubProvider(), "3.12.16", label="3.12")
-
-    folder = shims.shim_dir()
-    # a user's own file with the same name must survive
-    (folder / "python3.12.bat").write_text("@echo off\nmine\n", encoding="utf-8")
-
-    removed = shims.remove("python", "3.12")
-
-    assert (folder / "python3.12.bat").exists()
-    assert (folder / "python3.12.bat").read_text(encoding="utf-8").endswith("mine\n")
-    # the .cmd was ours, so it went
-    assert not (folder / "python3.12.cmd").exists()
-    assert removed
-
-
-def test_existing_lists_only_generated_files(home, monkeypatch, on_windows):
-    exe = store.version_dir("python", "3.12.16", kind="runtime", scoped=False)
-    exe = exe / "python.exe"
-    exe.parent.mkdir(parents=True)
-    exe.write_text("")
-    _fake_target(monkeypatch, exe)
-    shims.create(_StubProvider(), "3.12.16", label="3.12")
-
-    folder = shims.shim_dir()
-    (folder / "not-ours.txt").write_text("hello", encoding="utf-8")
-
-    found = [p.name for p in shims.existing()]
-    assert "not-ours.txt" not in found
-    assert all(name.startswith("python3.12") for name in found)
-
-
-def test_require_installed_rejects_a_missing_version(home, monkeypatch):
-    monkeypatch.setattr(
-        "envxx.store.installed_versions", lambda *a, **k: ["3.12.16"]
+    envvars.activate_tool_paths(
+        live_store / "runtime" / "python",
+        _runtime_dirs(live_store, "python", "3.11.18"),
     )
-    with pytest.raises(UsageError):
-        shims.require_installed(_StubProvider(), "3.11")
+
+    entries = windows["PATH"].split(os.pathsep)
+    assert str(rust[0]) in entries
+    assert str(rust[1]) in entries
 
 
-def test_require_installed_defaults_to_the_newest(home, monkeypatch):
-    monkeypatch.setattr(
-        "envxx.store.installed_versions", lambda *a, **k: ["3.11.18", "3.12.16"]
-    )
-    assert shims.require_installed(_StubProvider(), None) == "3.12.16"
+def test_activate_is_idempotent(windows, live_store):
+    dirs = _runtime_dirs(live_store, "python", "3.11.18", "Scripts")
+    envvars.activate_tool_paths(live_store / "runtime" / "python", dirs)
+    before = windows["PATH"]
+    assert envvars.activate_tool_paths(live_store / "runtime" / "python", dirs) is False
+    assert windows["PATH"] == before
 
 
-# -- shims always point at the global store ----------------------------------
-def test_a_runtime_shim_ignores_the_project_store(tmp_path, monkeypatch):
-    """PATH is machine-wide, so a shim must not point into a checkout.
-
-    Pointing it at a project's runtime makes the command die the moment that
-    directory is removed, and stores a long ../ path in the launcher.
-    """
-    from envxx.platforms import Platform
-    from envxx.providers.python_provider import PythonProvider
-
-    root = tmp_path / "proj"
-    project_runtime = root / ".envxx" / "runtime" / "python" / "3.10.22"
-    project_runtime.mkdir(parents=True)
-    (root / ".envxx" / store.MARKER).write_text(
-        '{"schema": 1, "layout": 2}', encoding="utf-8"
-    )
-    global_runtime = tmp_path / "home" / "runtime" / "python" / "3.10.22"
-    global_runtime.mkdir(parents=True)
-    (project_runtime / "python.exe").write_text("")
-    (global_runtime / "python.exe").write_text("")
-
-    monkeypatch.setenv(store.HOME_ENV, str(tmp_path / "home"))
-    monkeypatch.chdir(root)
-
-    exe, _ = shims._target_command(PythonProvider(Platform("windows", "x64")), "3.10.22")
-
-    assert exe.is_relative_to(tmp_path / "home")
-    assert not exe.is_relative_to(root)
+def test_activate_skips_a_pinned_store(windows, home, monkeypatch):
+    """ENVXX_HOME means 'this store only'; the real PATH is not ours to edit."""
+    monkeypatch.setenv(store.HOME_ENV, str(home))
+    windows["PATH"] = r"C:\Windows"
+    dirs = _runtime_dirs(home, "python", "3.11.18")
+    assert envvars.activate_tool_paths(home / "runtime" / "python", dirs) is False
+    assert windows["PATH"] == r"C:\Windows"
 
 
-def test_require_installed_only_considers_the_global_store(home, monkeypatch):
-    seen = []
+def test_deactivate_removes_the_tool(windows, live_store):
+    dirs = _runtime_dirs(live_store, "python", "3.11.18", "Scripts")
+    windows["PATH"] = os.pathsep.join([str(p) for p in dirs] + [r"C:\Windows"])
 
-    def fake_installed(tool, kind="app", scoped=False):
-        seen.append(scoped)
-        return ["3.10.22"]
-
-    monkeypatch.setattr(store, "installed_versions", fake_installed)
-    shims.require_installed(_StubProvider(), None)
-
-    assert seen == [False], "a shim must resolve against the global store"
+    assert envvars.deactivate_tool_paths(live_store / "runtime" / "python") is True
+    assert windows["PATH"] == r"C:\Windows"
 
 
-# -- project scope and shims -------------------------------------------------
-def test_set_path_refuses_a_project_only_runtime(tmp_path, monkeypatch, capsys):
-    """A shim is a PATH entry; PATH outlives the checkout it was made in."""
-    from envxx.cli import main
+def test_posix_activate_rewrites_the_managed_block(posix, live_store):
+    first = _runtime_dirs(live_store, "python", "3.10.22", "bin")
+    second = _runtime_dirs(live_store, "python", "3.11.18", "bin")
+    envvars.activate_tool_paths(live_store / "runtime" / "python", first)
+    envvars.activate_tool_paths(live_store / "runtime" / "python", second)
 
-    root = tmp_path / "proj"
-    (root / ".envxx" / "runtime" / "python" / "3.10.22").mkdir(parents=True)
-    (root / ".envxx" / store.MARKER).write_text(
-        '{"schema": 1, "layout": 2}', encoding="utf-8"
-    )
-    monkeypatch.setenv(store.HOME_ENV, str(tmp_path / "home"))
-    monkeypatch.chdir(root)
-
-    assert main(["python3.10", "set-path"]) == 1
-    printed = capsys.readouterr()
-    assert "no global install" in printed.err
-    assert "install -g" in printed.err
-    assert not (tmp_path / "home" / "bin").exists()
+    body = posix.read_text(encoding="utf-8")
+    assert "3.10.22" not in body
+    assert "3.11.18" in body
+    assert body.count("# >>> envxx: PATH >>>") == 1
 
 
-def test_set_path_is_hidden_for_installers(capsys):
-    """An installer has no binary, so the command cannot do anything."""
-    from envxx.cli import main
+# -- legacy bin cleanup ------------------------------------------------------
+def test_clean_legacy_bin_removes_the_entry_and_directory(windows, home):
+    folder = home / "bin"
+    folder.mkdir(parents=True)
+    (folder / "python3.10.exe").write_bytes(b"MZ")
+    windows["PATH"] = os.pathsep.join([str(folder), r"C:\Windows"])
 
-    main(["git", "--help"])
-    assert "set-path" not in capsys.readouterr().out
+    removed = envvars.clean_legacy_bin()
 
-    main(["python", "--help"])
-    assert "set-path" in capsys.readouterr().out
+    assert windows["PATH"] == r"C:\Windows"
+    assert not folder.exists()
+    assert str(folder) in removed
 
 
+def test_clean_legacy_bin_is_quiet_when_there_is_nothing(windows, home):
+    windows["PATH"] = r"C:\Windows"
+    assert envvars.clean_legacy_bin() == []
+    assert windows["PATH"] == r"C:\Windows"
+
+
+# -- the CLI surface ---------------------------------------------------------
 def _unwrapped(text: str) -> str:
     """Drop every whitespace character before matching a printed message.
 
     rich wraps at the terminal width, and a tmp_path is wider than that, so a
     single message arrives with newlines inside it. Removing the newlines is
     not enough: rich also breaks a long word mid-segment, and the break lands
-    next to a space ('... to' / 'PATH'), which leaves 'toPATH' behind. The
-    lengths differ between a POSIX and a Windows tmp_path, so an assertion
-    that survives one host can fail on the other.
+    next to a space ('... to' / 'PATH'), which leaves 'toPATH' behind.
     """
     return "".join(text.split())
 
 
-def test_set_path_adds_the_bin_directory_when_it_is_missing(
-    tmp_path, monkeypatch, capsys
-):
-    """The command makes a launcher callable by name, and a directory nothing
-    searches cannot do that: the PATH entry is part of the job."""
+def test_set_env_previous_value_is_readable(posix, capsys):
     from envxx.cli import main
 
-    folder = shims.shim_dir()
-    folder.mkdir(parents=True)
-    (tmp_path / "home" / "runtime" / "python" / "3.10.22").mkdir(parents=True)
-    monkeypatch.setattr(
-        shims, "require_installed", lambda provider, version: "3.10.22"
-    )
-    monkeypatch.setattr(
-        shims,
-        "create",
-        lambda provider, version, label=None: [folder / "python3.10.exe"],
-    )
-    monkeypatch.setattr(envvars, "read_path", lambda system=False: r"C:\Windows")
-    added = []
-
-    def fake_set_path(directory, system=False, append=False):
-        added.append(directory)
-        return directory, True
-
-    monkeypatch.setattr(envvars, "set_path", fake_set_path)
-    monkeypatch.setattr("envxx.cli._remind_new_shell", lambda: None)
-
-    assert main(["python3.10", "set-path"]) == 0
-
-    assert added == [str(folder)], "the bin directory must be put on PATH"
-    printed = _unwrapped(capsys.readouterr().out)
-    assert _unwrapped(f"added {folder} to PATH") in printed
-    assert "notonPATH" not in printed
+    assert main(["set-env", "FOO", "one"]) == 0
+    assert main(["set-env", "FOO", "two"]) == 0
+    printed = capsys.readouterr().out
+    assert "previousvalue:one" in _unwrapped(printed)
 
 
-def test_set_path_leaves_a_bin_directory_already_on_path_alone(
-    tmp_path, monkeypatch, capsys
-):
+def test_unset_path_removes_a_directory(posix, monkeypatch, capsys):
     from envxx.cli import main
 
-    folder = shims.shim_dir()
-    folder.mkdir(parents=True)
-    (tmp_path / "home" / "runtime" / "python" / "3.10.22").mkdir(parents=True)
-    monkeypatch.setattr(
-        shims, "require_installed", lambda provider, version: "3.10.22"
-    )
-    monkeypatch.setattr(
-        shims,
-        "create",
-        lambda provider, version, label=None: [folder / "python3.10.exe"],
-    )
-    monkeypatch.setattr(
-        envvars,
-        "read_path",
-        lambda system=False: os.pathsep.join([r"C:\Windows", str(folder)]),
-    )
-    monkeypatch.setattr(
-        envvars,
-        "set_path",
-        lambda *a, **k: pytest.fail("PATH must not be rewritten"),
-    )
-    monkeypatch.setattr("envxx.cli._remind_new_shell", lambda: None)
-
-    assert main(["python3.10", "set-path"]) == 0
-    assert "added" not in capsys.readouterr().out
-
-
-def test_a_failed_path_write_still_reports_the_created_shim(
-    tmp_path, monkeypatch, capsys
-):
-    """The launcher exists at that point; a PATH failure must not turn the
-    command into an error that hides it."""
-    from envxx.cli import main
-
-    folder = shims.shim_dir()
-    folder.mkdir(parents=True)
-    (tmp_path / "home" / "runtime" / "python" / "3.10.22").mkdir(parents=True)
-    monkeypatch.setattr(
-        shims, "require_installed", lambda provider, version: "3.10.22"
-    )
-    monkeypatch.setattr(
-        shims,
-        "create",
-        lambda provider, version, label=None: [folder / "python3.10.exe"],
-    )
-    monkeypatch.setattr(envvars, "read_path", lambda system=False: r"C:\Windows")
-
-    def boom(*_args, **_kwargs):
-        raise OSError("access denied")
-
-    monkeypatch.setattr(envvars, "set_path", boom)
-    monkeypatch.setattr("envxx.cli._remind_new_shell", lambda: None)
-
-    assert main(["python3.10", "set-path"]) == 0
-
-    printed = capsys.readouterr()
-    # rich wraps a long path at the terminal width; the words are what matter
-    flat_out = _unwrapped(printed.out)
-    flat_err = _unwrapped(printed.err)
-    assert "created" in flat_out
-    assert _unwrapped(str(folder / "python3.10.exe")) in flat_out
-    assert "couldnotadd" in flat_err
-    assert _unwrapped(f"envxx set-path {folder}") in flat_err
-
-
-def _record_remove(monkeypatch):
-    """Patch the PATH primitives so a CLI call is observable and harmless."""
-    removed = []
-    monkeypatch.setattr(
-        envvars,
-        "remove_path",
-        lambda directory, system=False: removed.append(directory) or True,
-    )
-    monkeypatch.setattr("envxx.cli._remind_new_shell", lambda: None)
-    return removed
-
-
-def test_unset_path_removes_a_directory(tmp_path, monkeypatch, capsys):
-    """set-env spells removal --unset, so set-path's --remove is not the verb
-    a user reaches for; 'unset-path' has to work as its own command."""
-    from envxx.cli import main
-
-    removed = _record_remove(monkeypatch)
-
-    assert main(["unset-path", r"C:\app"]) == 0
-
-    assert removed == [r"C:\app"]
+    envvars.set_path("/opt/app")
+    assert main(["unset-path", "/opt/app"]) == 0
+    assert "/opt/app" not in envvars.read_path()
     assert "removed" in _unwrapped(capsys.readouterr().out)
 
 
+def test_unset_path_reports_a_missing_entry(posix, capsys):
+    from envxx.cli import main
+
+    assert main(["unset-path", "/opt/nowhere"]) == 0
+    assert "isnotonPATH" in _unwrapped(capsys.readouterr().out)
+
+
+def test_unset_path_dry_run_writes_nothing(posix, monkeypatch, capsys):
+    from envxx.cli import main
+
+    monkeypatch.setattr(
+        envvars, "remove_path", lambda *a, **k: pytest.fail("PATH was rewritten")
+    )
+    assert main(["unset-path", "/opt/app", "--dry-run"]) == 0
+    assert "wouldremove" in _unwrapped(capsys.readouterr().out)
+
+
 def test_unset_path_needs_a_directory(capsys):
-    """Same exit code and shape as 'set-path' with no argument."""
     from envxx.cli import main
 
     assert main(["unset-path"]) == 1
     assert _unwrapped("usage: envxx unset-path") in _unwrapped(
         capsys.readouterr().err
     )
-
-
-def test_unset_path_reports_a_missing_entry(tmp_path, monkeypatch, capsys):
-    """Removing something that is not there is not an error, but it must not
-    claim to have removed it either."""
-    from envxx.cli import main
-
-    monkeypatch.setattr(
-        envvars, "remove_path", lambda directory, system=False: False
-    )
-    monkeypatch.setattr("envxx.cli._remind_new_shell", lambda: None)
-
-    assert main(["unset-path", r"C:\nowhere"]) == 0
-    assert "isnotonPATH" in _unwrapped(capsys.readouterr().out)
-
-
-def test_unset_path_dry_run_writes_nothing(monkeypatch, capsys):
-    from envxx.cli import main
-
-    monkeypatch.setattr(
-        envvars, "remove_path", lambda *a, **k: pytest.fail("PATH was rewritten")
-    )
-
-    assert main(["unset-path", r"C:\app", "--dry-run"]) == 0
-    assert "wouldremove" in _unwrapped(capsys.readouterr().out)
-
-
-def test_set_path_still_accepts_remove_and_unset(monkeypatch, capsys):
-    """The old spelling keeps working; --unset is the new alias beside it."""
-    from envxx.cli import main
-
-    for flag in ("--remove", "--unset"):
-        removed = _record_remove(monkeypatch)
-        assert main(["set-path", r"C:\app", flag]) == 0
-        assert removed == [r"C:\app"], flag
-        capsys.readouterr()
-
-
-def test_bin_prints_the_whole_path(tmp_path, monkeypatch, capsys):
-    """A truncated path is useless: the reader is meant to copy it."""
-    from envxx.cli import main
-
-    home = tmp_path / "home"
-    exe = home / "runtime" / "python" / "3.10.22" / "python.exe"
-    exe.parent.mkdir(parents=True)
-    exe.write_text("")
-    monkeypatch.setenv(store.HOME_ENV, str(home))
-
-    folder = shims.shim_dir()
-    folder.mkdir(parents=True)
-    (folder / "python3.10.exe").write_bytes(
-        b"MZ" + b"\n@@ENVXX-TARGET@@../runtime/python/3.10.22/python.exe\n"
-    )
-
-    assert main(["bin"]) == 0
-    printed = capsys.readouterr().out
-    assert str(exe) in printed
 
 
 def test_the_reminder_names_a_way_to_refresh_without_reopening(capsys):
@@ -560,50 +407,156 @@ def test_the_reminder_names_a_way_to_refresh_without_reopening(capsys):
         assert "source" in printed
 
 
-# -- PATH ordering -----------------------------------------------------------
-def test_set_path_prepends_by_default(tmp_path, monkeypatch):
-    """A directory the user just asked for should win over the rest of PATH."""
+# -- listing the environment -------------------------------------------------
+def test_env_lists_the_user_scope_by_default(windows, home, capsys):
+    from envxx.cli import main
+
+    windows.update({"FOO": "one", "BAR": "two"})
+    assert main(["env"]) == 0
+    printed = capsys.readouterr().out
+    assert "user environment" in printed
+    assert "FOO" in printed and "one" in printed
+    assert "BAR" in printed and "two" in printed
+
+
+def test_env_system_reads_the_machine_key(monkeypatch, capsys):
+    from envxx.cli import main
+
+    seen = []
+
+    def fake_list(system=False):
+        seen.append(system)
+        return [("MachineVar", "yes")]
+
+    monkeypatch.setattr(envvars, "list_env", fake_list)
+    monkeypatch.setattr(envvars, "supports_system_scope", lambda: True)
+
+    assert main(["env", "--system"]) == 0
+    assert seen == [True]
+    assert "system environment" in capsys.readouterr().out
+
+    assert main(["env", "-s"]) == 0
+    assert seen == [True, True]
+
+
+def test_env_user_flag_stays_on_the_user_scope(monkeypatch, capsys):
+    from envxx.cli import main
+
+    seen = []
+    monkeypatch.setattr(
+        envvars, "list_env", lambda system=False: seen.append(system) or []
+    )
+    assert main(["env", "-u"]) == 0
+    assert seen == [False]
+    assert "no user environment variables" in capsys.readouterr().err
+
+
+def test_env_system_is_refused_where_it_does_not_exist(monkeypatch, capsys):
+    from envxx.cli import main
+
+    monkeypatch.setattr(envvars, "supports_system_scope", lambda: False)
+    assert main(["env", "-s"]) == 1
+    assert "system scope is not supported" in capsys.readouterr().err
+
+
+def test_posix_env_lists_the_managed_variables(posix, home, monkeypatch):
+    monkeypatch.setattr(envvars, "is_windows", lambda: False)
+    envvars.set_env("FOO", "one")
+    envvars.set_env("BAR", r"C:\x")
+    printed = envvars.list_env()
+    assert printed == [("FOO", "one"), ("BAR", r"C:\x")]
+
+
+def test_path_shows_a_system_scope(monkeypatch, capsys):
+    from envxx.cli import main
+
+    target = store.version_dir("python", "3.11.18", kind="runtime")
+    called = []
+    monkeypatch.setattr(envvars, "supports_system_scope", lambda: True)
     monkeypatch.setattr(envvars, "is_windows", lambda: True)
-    written = {}
     monkeypatch.setattr(
-        envvars, "_win_write", lambda n, v, s: written.setdefault("value", v)
+        envvars,
+        "read_path",
+        lambda system=False: called.append(system) or str(target),
     )
-    monkeypatch.setattr(envvars, "_win_broadcast", lambda: None)
-    monkeypatch.setattr(envvars, "_win_read", lambda n, s=False: r"C:\existing")
+    monkeypatch.setattr("envxx.cli._remind_new_shell", lambda: None)
 
-    envvars.set_path(str(tmp_path / "new"))
+    assert main(["path", "-s"]) == 0
+    # startup cleanup reads the user scope; the table reads the one asked for
+    assert True in called
+    assert "system PATH" in capsys.readouterr().out
 
-    assert written["value"].split(os.pathsep)[0].endswith("new")
+    called.clear()
+    assert main(["path"]) == 0
+    assert called and set(called) == {False}
+    assert "user PATH" in capsys.readouterr().out
 
 
-def test_set_path_append_puts_it_last(tmp_path, monkeypatch):
-    monkeypatch.setattr(envvars, "is_windows", lambda: True)
-    written = {}
+def test_legacy_bin_is_cleaned_on_startup(monkeypatch, home, capsys):
+    """An upgrade from 2.x must not leave a stale ~/.envxx/bin on PATH."""
+    from envxx import cli
+
+    folder = home / "bin"
+    folder.mkdir(parents=True)
+    cleaned = []
     monkeypatch.setattr(
-        envvars, "_win_write", lambda n, v, s: written.setdefault("value", v)
+        envvars, "clean_legacy_bin", lambda: cleaned.append(True) or []
     )
-    monkeypatch.setattr(envvars, "_win_broadcast", lambda: None)
-    monkeypatch.setattr(envvars, "_win_read", lambda n, s=False: r"C:\existing")
-
-    envvars.set_path(str(tmp_path / "new"), append=True)
-
-    assert written["value"].split(os.pathsep)[-1].endswith("new")
-
-
-def test_re_adding_does_not_reorder(tmp_path, monkeypatch):
-    """Running it twice must not move an entry that is already there."""
-    target = tmp_path / "mine"
-    monkeypatch.setattr(envvars, "is_windows", lambda: True)
-    monkeypatch.setattr(envvars, "_win_broadcast", lambda: None)
+    monkeypatch.setattr(cli, "_migrate_any_store", lambda: None)
     monkeypatch.setattr(
-        envvars, "_win_read", lambda n, s=False: os.pathsep.join([r"C:\a", str(target)])
+        cli,
+        "selfupdate",
+        type("S", (), {"sweep_stale": staticmethod(lambda: None)}),
     )
-    written = {}
+    monkeypatch.setattr(cli, "app", lambda args=None, standalone_mode=True: None)
+
+    cli.main(["--help"])
+    assert cleaned == [True]
+
+
+def test_a_failed_cleanup_does_not_stop_a_command(monkeypatch):
+    from envxx import cli
+
+    def boom():
+        raise OSError("registry unavailable")
+
+    monkeypatch.setattr(envvars, "clean_legacy_bin", boom)
+    monkeypatch.setattr(cli, "_migrate_any_store", lambda: None)
     monkeypatch.setattr(
-        envvars, "_win_write", lambda n, v, s: written.setdefault("value", v)
+        cli,
+        "selfupdate",
+        type("S", (), {"sweep_stale": staticmethod(lambda: None)}),
     )
 
-    expanded, changed = envvars.set_path(str(target))
+    assert cli.main(["--version"]) == 0
 
-    assert changed is False
-    assert "value" not in written, "an unchanged PATH must not be rewritten"
+
+def test_activate_is_idempotent_on_posix(posix, live_store, monkeypatch):
+    """A second activation must not report a change and rewrite the block."""
+    monkeypatch.setattr(envvars, "is_windows", lambda: False)
+    root = live_store / "runtime" / "python"
+    dirs = [root / "3.11.18", root / "3.11.18" / "bin"]
+
+    assert envvars.activate_tool_paths(root, dirs) is True
+    before = posix.read_text(encoding="utf-8")
+    assert envvars.activate_tool_paths(root, dirs) is False
+    assert posix.read_text(encoding="utf-8") == before
+
+
+def test_a_locked_legacy_launcher_does_not_fail_the_cleanup(windows, home, monkeypatch):
+    """An old shim may be running (python3.10.exe); the PATH entry still goes."""
+    folder = home / "bin"
+    folder.mkdir(parents=True)
+    (folder / "python3.10.exe").write_bytes(b"MZ")
+    windows["PATH"] = os.pathsep.join([str(folder), r"C:\Windows"])
+
+    def locked(path):
+        raise PermissionError("in use")
+
+    monkeypatch.setattr("envxx.store.remove_path", locked)
+
+    removed = envvars.clean_legacy_bin()
+
+    assert windows["PATH"] == r"C:\Windows"
+    assert str(folder) in removed
+    assert folder.is_dir()  # left for the next start

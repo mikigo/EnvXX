@@ -15,11 +15,11 @@ permissions:
 jobs:
   test:
     # Two hosts, not one. The suite spends a lot of effort deciding which
-    # platform it is on — shim format, shell rc files, the registry, the
-    # desktop opener — and a Windows-only or Linux-only run leaves half of
-    # those branches untested while reporting green. This shipped twice
-    # before: tests that assumed the Windows shim form and the os.startfile
-    # opener passed locally and failed on the Ubuntu runner.
+    # platform it is on — shell rc files, the registry, the desktop opener —
+    # and a Windows-only or Linux-only run leaves half of those branches
+    # untested while reporting green. This shipped twice before: tests that
+    # assumed one platform's form passed locally and failed on the Ubuntu
+    # runner.
     strategy:
       fail-fast: false
       matrix:
@@ -142,10 +142,9 @@ jobs:
           "$py" -m pip install -e . pyinstaller
 
       # Linux builds from scripts/envxx-linux.spec: the fix for the glibc
-      # floor is a spec-only API (exclude_system_libraries), and the spec
-      # carries the shim path too. Windows and macOS keep the command line —
-      # there is nothing to exclude there, and a spec would only add a second
-      # place to keep the entry point in step.
+      # floor is a spec-only API (exclude_system_libraries). Windows and macOS
+      # keep the command line — there is nothing to exclude there, and a spec
+      # would only add a second place to keep the entry point in step.
       - name: build
         shell: bash
         run: |
@@ -157,7 +156,6 @@ jobs:
           else
             "$py" -m PyInstaller --clean --noconfirm --onefile --name envxx \
               --paths . --hidden-import envxx \
-              --add-data "$GITHUB_WORKSPACE/envxx/data/envxx-shim.exe:envxx/data" \
               --distpath dist --workpath build/work --specpath build \
               envxx/__main__.py
           fi

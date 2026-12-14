@@ -1,9 +1,9 @@
 """Run the suite as if the host were a different platform.
 
 This project branches on the host in several places a Windows-only or
-Linux-only run never reaches: the shim format, the shell rc files, the Windows
-registry, and the desktop opener. Twice, a test that assumed one platform
-passed locally and failed on the Ubuntu runner.
+Linux-only run never reaches: the shell rc files, the Windows registry, and
+the desktop opener. Twice, a test that assumed one platform passed locally
+and failed on the Ubuntu runner.
 
 Running the suite natively only covers the host it runs on. This plugin makes
 both coverable from one machine:
@@ -47,21 +47,17 @@ def _cross_platform_host(request):
 
     import envxx.envvars as envvars
     import envxx.install as install
-    import envxx.shims as shims
 
     saved = {
         "install._host": install._host,
-        "shims._is_windows": shims._is_windows,
         "envvars.is_windows": envvars.is_windows,
     }
 
     install._host = lambda: host
-    shims._is_windows = lambda: host == "windows"
     envvars.is_windows = lambda: host == "windows"
 
     try:
         yield
     finally:
         install._host = saved["install._host"]
-        shims._is_windows = saved["shims._is_windows"]
         envvars.is_windows = saved["envvars.is_windows"]

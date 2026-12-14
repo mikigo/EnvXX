@@ -9,14 +9,17 @@ The platform split is not cosmetic. Windows keeps the user environment in the
 registry and broadcasts a message so new processes pick it up; POSIX systems
 keep it in shell startup files, which only new shells read. Neither can change
 the environment of a terminal that is already open, and both say so.
+
+PATH is managed differently from a single variable: envxx owns a set of
+directories (one per installed runtime) and rewrites the whole set on every
+change, so installing a new version of a tool replaces the old one rather than
+piling another entry on top.
 """
 from __future__ import annotations
 
 import json
 import os
 import re
-import shutil
-import subprocess
 import time
 from pathlib import Path
 
@@ -29,9 +32,13 @@ HOME_ENV = store.HOME_ENV
 # setx refuses anything longer outright, so PATH is edited in place instead.
 _PATH_NAME = "PATH"
 
+# Written by 1.x-2.x when a tool got a launcher in ~/.envxx/bin. Removed by
+# 'envxx path --clean'.
+LEGACY_BIN_DIR = "bin"
+
 
 def _backup_dir() -> Path:
-    return store.home() / ".backup"
+    return store.global_home() / ".backup"
 
 
 def _snapshot(kind: str, name: str, previous: str | None) -> Path:
@@ -73,6 +80,32 @@ def _reject_path_name(name: str) -> None:
         )
 
 
+def _normalized(value: str) -> str:
+    """A PATH entry in the form two entries can be compared by.
+
+    '$HOME' and '~' are resolved against the real home directory rather than
+    the environment, because a startup file may be read by a process whose
+    HOME is unset (and on Windows it never is).
+    """
+    expanded = value
+    if expanded.startswith("$HOME"):
+        expanded = str(Path.home()) + expanded[len("$HOME"):]
+    expanded = os.path.expanduser(os.path.expandvars(expanded))
+    return os.path.normcase(os.path.normpath(expanded))
+
+
+def _same_path(left: str, right: str) -> bool:
+    """Compare two PATH entries the way the filesystem would."""
+    return _normalized(left) == _normalized(right)
+
+
+def _under(value: str, root: str) -> bool:
+    """Whether a PATH entry lives inside a directory (e.g. a tool's store)."""
+    expanded = _normalized(value)
+    target = os.path.normcase(os.path.normpath(str(root)))
+    return expanded == target or expanded.startswith(target + os.sep)
+
+
 # ---------------------------------------------------------------------------
 # Windows
 # ---------------------------------------------------------------------------
@@ -95,6 +128,34 @@ def _win_read(name: str, system: bool) -> str | None:
     except FileNotFoundError:
         return None
     return str(value)
+
+
+def _win_list(system: bool) -> list[tuple[str, str]]:
+    """Every value in the user or machine environment key.
+
+    Reading the machine key needs no elevation; writing it does, which is
+    why the scope is offered for inspection as well as for set_env.
+    """
+    import winreg
+
+    root, subkey = _win_scope(system)
+    try:
+        key = winreg.OpenKey(root, subkey)
+    except FileNotFoundError:
+        return []
+    values: list[tuple[str, str]] = []
+    try:
+        index = 0
+        while True:
+            try:
+                name, value, _kind = winreg.EnumValue(key, index)
+            except OSError:
+                break
+            values.append((str(name), str(value)))
+            index += 1
+    finally:
+        key.Close()
+    return values
 
 
 def _win_write(name: str, value: str, system: bool) -> None:
@@ -128,7 +189,7 @@ def _win_broadcast() -> None:
 
     SendMessageTimeout rather than SendMessage: the plain call blocks until
     every top-level window answers, and one hung application is enough to
-    make 'envxx set_env' hang forever. The registry write has already
+    make 'envxx set-env' hang forever. The registry write has already
     happened at this point, so a timed-out broadcast is not worth failing for.
     """
     import ctypes
@@ -168,67 +229,197 @@ def _marker(name: str) -> tuple[str, str]:
     return begin, end
 
 
-def _posix_read_rc(name: str) -> str | None:
-    begin, _ = _marker(name)
+def _block_pattern(name: str) -> re.Pattern[str]:
+    begin, end = _marker(name)
+    return re.compile(re.escape(begin) + r".*?" + re.escape(end) + r"\n?", re.S)
+
+
+def _write_block(text: str, name: str, body: str) -> str:
+    """Replace or append the marked block for `name`.
+
+    A replacement function is used rather than a string: a value may contain
+    backslashes or regex escapes ('a\\1b', 'C:\\Users\\x'), and re.sub would
+    interpret them as template escape sequences.
+    """
+    begin, end = _marker(name)
+    block = f"{begin}\n{body}\n{end}\n"
+    pattern = _block_pattern(name)
+    if pattern.search(text):
+        return pattern.sub(lambda _match: block, text)
+    if text and not text.endswith("\n"):
+        text += "\n"
+    return text + block
+
+
+def _read_block(name: str) -> str | None:
+    """The body between the markers, whichever startup file holds it."""
+    pattern = _block_pattern(name)
     for rc in _shell_rc_files():
         if not rc.is_file():
             continue
         text = rc.read_text(encoding="utf-8", errors="replace")
-        if begin not in text:
-            continue
-        match = re.search(
-            re.escape(begin) + r"\n(.*?)\n# <<< envxx: " + re.escape(name),
-            text,
-            re.S,
-        )
+        match = pattern.search(text)
         if match:
-            return match.group(1)
+            lines = match.group(0).splitlines()
+            return "\n".join(lines[1:-1])
     return None
 
 
-def _posix_write_rc(name: str, line: str) -> Path:
-    """Put one export line inside a marked block in the user's startup file."""
+def _posix_managed_names() -> list[str]:
+    """Variable names envxx manages in this shell's startup files."""
+    names: list[str] = []
+    for rc in _shell_rc_files():
+        if not rc.is_file():
+            continue
+        text = rc.read_text(encoding="utf-8", errors="replace")
+        for match in re.finditer(r"^# >>> envxx: (?P<name>.+?) >>>$", text, re.M):
+            name = match.group("name")
+            if name != _PATH_NAME and name not in names:
+                names.append(name)
+    return names
+
+
+def _rc_file_for_write() -> Path:
+    """The first startup file this shell would read; created if missing."""
     rc = _shell_rc_files()[0]
     rc.touch(exist_ok=True)
-    text = rc.read_text(encoding="utf-8", errors="replace")
-    begin, end = _marker(name)
-    block = f"{begin}\n{line}\n{end}\n"
-
-    if begin in text:
-        text = re.sub(
-            re.escape(begin) + r".*?" + re.escape(end) + r"\n?",
-            block,
-            text,
-            flags=re.S,
-        )
-    else:
-        if text and not text.endswith("\n"):
-            text += "\n"
-        text += block
-    rc.write_text(text, encoding="utf-8")
     return rc
 
 
-def _posix_remove_rc(name: str) -> bool:
-    begin, end = _marker(name)
+def _read_rc(path: Path) -> str:
+    """The startup file's text, or '' when it does not exist yet."""
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def _sh_value(value: str) -> str:
+    """Escape a value for a double-quoted shell assignment.
+
+    Backslash, double quote, dollar and backtick are the four characters a
+    double-quoted string interprets. The written text has to evaluate back to
+    the exact value the user gave.
+    """
+    escaped = (
+        value.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("$", "\\$")
+        .replace("`", "\\`")
+    )
+    return f'"{escaped}"'
+
+
+def _sh_path(value: str) -> str:
+    """Escape a PATH value for a double-quoted assignment.
+
+    Unlike _sh_value this leaves '$' alone: '$HOME/...' is meant to expand at
+    shell startup, and escaping it would write a literal directory name. Only
+    the characters that break a double-quoted string are escaped.
+    """
+    escaped = (
+        value.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("`", "\\`")
+    )
+    return f'"{escaped}"'
+
+
+def _unsh_value(text: str) -> str:
+    """Undo _sh_value for a value read back from a startup file."""
+    if len(text) >= 2 and text[0] == text[-1] == '"':
+        text = text[1:-1]
+    out: list[str] = []
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if char == "\\" and index + 1 < len(text):
+            nxt = text[index + 1]
+            if nxt in ('"', "\\", "$", "`"):
+                out.append(nxt)
+                index += 2
+                continue
+        out.append(char)
+        index += 1
+    return "".join(out)
+
+
+def _posix_read_value(name: str) -> str | None:
+    body = _read_block(name)
+    if body is None:
+        return None
+    match = re.search(rf'^export\s+{re.escape(name)}=(.*)$', body, re.MULTILINE)
+    if not match:
+        return None
+    return _unsh_value(match.group(1).strip())
+
+
+def _posix_write_value(name: str, value: str) -> Path:
+    rc = _rc_file_for_write()
+    text = _read_rc(rc)
+    body = f"export {name}={_sh_value(value)}"
+    rc.write_text(_write_block(text, name, body), encoding="utf-8")
+    return rc
+
+
+def _posix_remove_value(name: str) -> bool:
+    pattern = _block_pattern(name)
     removed = False
     for rc in _shell_rc_files():
         if not rc.is_file():
             continue
         text = rc.read_text(encoding="utf-8", errors="replace")
-        if begin not in text:
+        if not pattern.search(text):
             continue
-        rc.write_text(
-            re.sub(
-                re.escape(begin) + r".*?" + re.escape(end) + r"\n?",
-                "",
-                text,
-                flags=re.S,
-            ),
-            encoding="utf-8",
-        )
+        rc.write_text(pattern.sub("", text), encoding="utf-8")
         removed = True
     return removed
+
+
+# -- managed PATH block ------------------------------------------------------
+def _literal(path: str) -> str:
+    """A PATH entry as written into the rc file.
+
+    Paths below the home directory are written with $HOME so moving the store
+    (or the whole home directory) keeps the entry valid.
+    """
+    expanded = os.path.expanduser(path)
+    home = str(Path.home())
+    if os.path.normcase(expanded).startswith(os.path.normcase(home) + os.sep):
+        return "$HOME/" + expanded[len(home) + 1:].replace(os.sep, "/")
+    return expanded.replace(os.sep, "/")
+
+
+def _posix_path_entries() -> list[str]:
+    """The directories envxx put on PATH, in order.
+
+    Returns the entries as written ('$HOME/...'), because rewriting the block
+    must not lose the relocation-friendly spelling. Comparisons go through
+    _same_path/_under, which expand both sides.
+    """
+    body = _read_block(_PATH_NAME)
+    if body is None:
+        return []
+    match = re.search(r'^export\s+PATH=(.*)$', body, re.MULTILINE)
+    if not match:
+        return []
+    raw = match.group(1).strip()
+    if len(raw) >= 2 and raw[0] == raw[-1] == '"':
+        raw = raw[1:-1]
+    raw = raw.removesuffix(":$PATH").removesuffix(":${PATH}")
+    return [entry for entry in raw.split(":") if entry]
+
+
+def _posix_write_path(entries: list[str]) -> Path:
+    rc = _rc_file_for_write()
+    text = _read_rc(rc)
+    if entries:
+        joined = ":".join(entries)
+        body = f"export PATH={_sh_path(joined + ':$PATH')}"
+    else:
+        body = "export PATH=$PATH"
+    rc.write_text(_write_block(text, _PATH_NAME, body), encoding="utf-8")
+    return rc
 
 
 # ---------------------------------------------------------------------------
@@ -246,7 +437,24 @@ def supports_system_scope() -> bool:
 def read_env(name: str, system: bool = False) -> str | None:
     if is_windows():
         return _win_read(name, system)
-    return _posix_read_rc(name)
+    return _posix_read_value(name)
+
+
+def list_env(system: bool = False) -> list[tuple[str, str]]:
+    """Every variable in the user or machine environment, as (name, value).
+
+    Windows enumerates the registry key; POSIX reports the marked blocks
+    envxx wrote into the startup file, which is the only part of the shell
+    environment a file can describe.
+    """
+    if is_windows():
+        return _win_list(system)
+    values: list[tuple[str, str]] = []
+    for name in _posix_managed_names():
+        value = _posix_read_value(name)
+        if value is not None:
+            values.append((name, value))
+    return values
 
 
 def set_env(name: str, value: str, system: bool = False) -> str | None:
@@ -262,14 +470,16 @@ def set_env(name: str, value: str, system: bool = False) -> str | None:
         _win_write(name, value, system)
         _win_broadcast()
     else:
-        rc = _posix_write_rc(name, f'export {name}="{value}"')
-        return previous
+        _posix_write_value(name, value)
     return previous
 
 
 def unset_env(name: str, system: bool = False) -> bool:
     _reject_path_name(name)
     previous = read_env(name, system)
+    if previous is None and not is_windows():
+        # nothing to remove: a backup of 'unset' would only clutter the list
+        return False
     _snapshot("env", name, previous)
 
     if is_windows():
@@ -277,11 +487,19 @@ def unset_env(name: str, system: bool = False) -> bool:
         if gone:
             _win_broadcast()
         return gone
-    return _posix_remove_rc(name)
+    return _posix_remove_value(name)
 
 
 def read_path(system: bool = False) -> str:
-    return read_env(_PATH_NAME, system) or ""
+    """The PATH envxx manages, as a ':'-joined string.
+
+    On Windows that is the real user PATH. On POSIX it is only the directories
+    in envxx's marked block, because the rest of PATH is the shell's business
+    and is preserved with '$PATH' in the same line.
+    """
+    if is_windows():
+        return _win_read(_PATH_NAME, system) or ""
+    return os.pathsep.join(_posix_path_entries())
 
 
 def _split_path(value: str) -> list[str]:
@@ -305,20 +523,19 @@ def set_path(
     current = read_path(system)
     entries = _split_path(current)
 
-    if any(Path(entry).expanduser() == Path(expanded) for entry in entries):
+    if any(_same_path(entry, expanded) for entry in entries):
         return expanded, False
 
     _snapshot("path", _PATH_NAME, current)
-    if append:
-        entries = [*entries, expanded]
-    else:
-        entries = [expanded, *entries]
-
     if is_windows():
+        entries = [*entries, expanded] if append else [expanded, *entries]
         _win_write(_PATH_NAME, os.pathsep.join(entries), system)
         _win_broadcast()
     else:
-        _posix_write_rc(_PATH_NAME, f'export PATH="{expanded}:$PATH"')
+        entries = [*entries, _literal(expanded)] if append else [
+            _literal(expanded), *entries
+        ]
+        _posix_write_path(entries)
     return expanded, True
 
 
@@ -327,7 +544,7 @@ def remove_path(directory: str, system: bool = False) -> bool:
     expanded = _expand(directory)
     current = read_path(system)
     entries = _split_path(current)
-    kept = [e for e in entries if Path(e).expanduser() != Path(expanded)]
+    kept = [entry for entry in entries if not _same_path(entry, expanded)]
     if len(kept) == len(entries):
         return False
 
@@ -336,8 +553,112 @@ def remove_path(directory: str, system: bool = False) -> bool:
         _win_write(_PATH_NAME, os.pathsep.join(kept), system)
         _win_broadcast()
     else:
-        _posix_remove_rc(_PATH_NAME)
+        _posix_write_path(kept)
     return True
+
+
+def _current_entries() -> list[str]:
+    """PATH entries as a list, in the spelling files use.
+
+    POSIX keeps '$HOME/...' in the rc block so the store can move; writing it
+    back has to keep that spelling, while comparisons expand it.
+    """
+    if is_windows():
+        return _split_path(read_path())
+    return _posix_path_entries()
+
+
+def _write_entries(entries: list[str]) -> None:
+    if is_windows():
+        _win_write(_PATH_NAME, os.pathsep.join(entries), system=False)
+        _win_broadcast()
+    else:
+        _posix_write_path(entries)
+
+
+def activate_tool_paths(root: Path, directories: list[Path]) -> bool:
+    """Make one version's directories the current ones for its tool.
+
+    Every entry under `root` (the tool's directory in the store) is removed
+    first, so installing 3.11 after 3.10 replaces it instead of stacking a
+    second python on PATH. The new directories go in front: the tool just
+    installed or selected is the one the user meant.
+
+    Returns whether PATH changed.
+    """
+    if os.environ.get(HOME_ENV):
+        # ENVXX_HOME means "this process uses exactly this store": a sandbox
+        # or CI job must not write the developer's real PATH.
+        return False
+
+    root_text = str(root)
+    entries = _current_entries()
+    kept = [entry for entry in entries if not _under(entry, root_text)]
+    merged: list[str] = []
+    for path in directories:
+        wanted = str(path) if is_windows() else _literal(str(path))
+        if not any(_same_path(wanted, entry) for entry in merged):
+            merged.append(wanted)
+    merged.extend(
+        entry for entry in kept
+        if not any(_same_path(entry, path) for path in merged)
+    )
+
+    # compare by meaning, not by spelling: a '$HOME/...' entry and the
+    # absolute path it expands to describe the same directory
+    if len(merged) == len(entries) and all(
+        _same_path(left, right) for left, right in zip(merged, entries)
+    ):
+        return False
+
+    _snapshot("path", _PATH_NAME, read_path())
+    _write_entries(merged)
+    return True
+
+
+def deactivate_tool_paths(root: Path) -> bool:
+    """Remove every PATH entry that lives inside a tool's store directory."""
+    root_text = str(root)
+    entries = _current_entries()
+    kept = [entry for entry in entries if not _under(entry, root_text)]
+    if len(kept) == len(entries):
+        return False
+
+    _snapshot("path", _PATH_NAME, read_path())
+    _write_entries(kept)
+    return True
+
+
+def clean_legacy_bin() -> list[str]:
+    """Remove the ~/.envxx/bin entry and directory left by 2.x.
+
+    Shim launchers are gone, so the directory only holds stale copies that
+    would shadow the PATH entries envxx now manages. Runs on every start as
+    well as from 'envxx path --clean', so an upgrade tidies itself up.
+
+    A launcher that is currently running (an old 'python3.10.exe' shim) cannot
+    be deleted on Windows. That is not an error: the PATH entry is gone, and
+    the next start after the process exits will finish the job.
+    """
+    folder = store.global_home() / LEGACY_BIN_DIR
+    removed: list[str] = []
+
+    entries = _current_entries()
+    kept = [entry for entry in entries if not _under(entry, str(folder))]
+    if len(kept) != len(entries):
+        _snapshot("path", _PATH_NAME, read_path())
+        _write_entries(kept)
+        removed.append(str(folder))
+
+    if folder.is_dir():
+        try:
+            store.remove_path(folder)
+        except OSError:
+            pass
+        else:
+            if str(folder) not in removed:
+                removed.append(str(folder))
+    return removed
 
 
 def backups() -> list[Path]:

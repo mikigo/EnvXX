@@ -4,7 +4,7 @@
 
 先读这两个模板，它们覆盖了大多数形态：
 
-- `envxx/providers/uv_provider.py`：GitHub release，二进制在压缩包根目录，`strip_top=False`。
+- `envxx/providers/opencode_provider.py`：GitHub release，二进制在压缩包根目录，`strip_top=False`。
 - `envxx/providers/go_provider.py`：官方 JSON 清单，每个文件自带 sha256，六个平台都有。
 
 目录结构（技能可用 `envxx/` 就是仓库根）：
@@ -21,11 +21,11 @@ envxx/providers/
 
 ```python
 ToolSpec(
-    name="uv",                          # 命令里的名字，也是 ~/.envxx/tools/<name>/
+    name="opencode",                    # 命令里的名字，也是 ~/.envxx/app/<name>/
     kind="runtime",                     # runtime 可多版本并存；app 只留最新
     versioned=True,                     # 有版本号的工具都是 True
     summary="uv, the Python package manager",   # envxx --help 里那一行
-    selector_prefixes=("uv",),          # 'uv0.13' 靠这个前缀匹配
+    selector_prefixes=("opencode",),    # 'opencode1.2' 靠这个前缀匹配
     aliases=(),                         # 额外别名，和 name 等价
     entrypoints=(                       # 用户能直接调的命令名
         EntryPoint("uv", "uv"),
@@ -93,9 +93,22 @@ class FooProvider(VersionedProvider):
 `format` 只能是 `"zip"`、`"tar.gz"`、`"tar.xz"`、`"exe"`（`exe` 表示单文件，如 AppImage）。`archive.py` **还不支持 `.7z`**；要用得先扩展它。`.tar.xz` 通过 `tarfile` 的 lzma 后端读，PyInstaller 会把它一起打进去（已实测）。
 
 `InstallPlan(version, asset, strip_top=True, components=None, single_name=None)`
-`strip_top` 剥掉压缩包最外层目录。**先解包看清楚再决定**：uv 的包里是 `uv.exe` 直接在根，所以 `False`；bun 的包是 `bun-windows-x64/bun.exe`，所以 `True`。
+`strip_top` 剥掉压缩包最外层目录。**先解包看清楚再决定**：opencode 的包里是 `opencode.exe` 直接在根，所以 `False`；dbeaver 的包是 `dbeaver/dbeaver.exe`，所以 `True`。
 
 `components` 用于**按组件分目录打包**的 bundle，形如 `<product>/<component>/<file>`：只解出这几组件，并去掉组件那一层，让它们合并到根下。这是 Rust 独立安装包的形态（`envxx/providers/rust_provider.py`），它和 rust 自己的 `install.sh` 做的事一致：`rustc`、`cargo`、`rust-std-<target>`、`rust-mingw` 各自树下都有 `bin/`、`lib/`，必须合在一起。设了 `components` 就忽略 `strip_top`。不要用 `strip_top` 硬套——那样只会留下第一个组件的目录名。
+
+## PATH 目录
+
+运行时装好后会自动把入口所在目录放进 PATH，顺序由 `Provider.path_directories(version)` 决定。默认实现从 `entrypoints` 推导：每个入口候选路径的父目录（去重，按声明顺序）。所以新增运行时通常什么都不用写——只要 `entrypoints` 和 `entrypoint_candidates()` 对了，PATH 就对了。
+
+需要特例时才覆写，例如一个工具的命令不在入口旁边：
+
+```python
+def path_directories(self, version):
+    return super().path_directories(version) + [store.version_dir(...) / "extra"]
+```
+
+应用（`kind="app"`）不会进 PATH，这个方法只对运行时生效。
 
 ## 覆盖入口路径
 
@@ -140,7 +153,7 @@ def entrypoint_candidates(self, name, version=None):
 不同来源的版本写法不一致，统一成 `1.27.4` 这种纯数字点分形式：
 
 - Go 的 `go1.27.4` → `1.27.4`
-- Bun 的 `bun-v1.4.4` → `1.4.4`
+- opencode 的 `v1.4.4` → `1.4.4`
 - Adoptium 的 `21.0.13+9` → 用 `semver` 字段，剥掉 `+` 后面
 - Node 的 `v22.14.0` → `22.14.0`
 
@@ -151,7 +164,7 @@ def entrypoint_candidates(self, name, version=None):
 **不要在 provider 里排序。** `Provider.search()` 已经统一 `newest_first()`。需要折叠时覆写 `display_versions()` 并调用 `latest_per_line(self.search(), depth=N)`：
 
 - `depth=1`：每行一个主版本（node 20/22/24、jdk 17/21/25）
-- `depth=2`：每行一个次版本（go 1.26/1.27、uv 0.12/0.13、bun 1.3/1.4）
+- `depth=2`：每行一个次版本（go 1.26/1.27、rust 1.90/1.91）
 
 `search_all()` 默认返回完整目录，不用覆写，除非获取全量需要额外请求。
 
@@ -230,7 +243,6 @@ envxx <tool>0.x --version         # 选择器形式，真的能跑
 
 - macOS 的 JDK 是 `Contents/Home/bin/java`，不是 `bin/java`。
 - Adoptium 的 `openjdk_version` 四段和三段混用，用 `semver`。
-- 独立版 Bun 只有 `bun.exe`，没有 `bunx`。
-- 顶层目录名经常山寨：Go 的包顶层就叫 `go`，bun 的叫 `bun-windows-x64`。
+- 顶层目录名经常山寨：Go 的包顶层就叫 `go`，Notepad-- 的叫 `Notepad--v3.9.2-win10-portable`。
 - GitHub API 未登录 60 次/小时，分页拉取时别翻到底才发现 403。
 - `per_page=100` 的 URL 里包含 `page=1` 子串，测试桩别用 `in`。

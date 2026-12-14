@@ -12,7 +12,7 @@
       "id": 1,
       "eval_name": "multi-runtime-setup",
       "prompt": "我要在这台 Windows 机器上同时准备 Node 22 和 Node 24 两个版本，还要 Go 1.27 和 JDK 21，都别装到系统里。装完告诉我怎么确认每个都跑起来了，命令给我。",
-      "expected_output": "用 envxx 的 install/search/where 和版本选择器，给出可执行的命令序列，并说明 ~/.envxx 的位置。",
+      "expected_output": "用 envxx 的 install/search/where/use 和版本选择器，说明 install 会把该版本放到 PATH、同一工具只有一个版本在 PATH 上（用 envxx node22 use / node24 use 切换），并给出确认命令和 ~/.envxx 的位置。",
       "files": []
     },
     {
@@ -27,6 +27,13 @@
       "eval_name": "debug-missing-entrypoint",
       "prompt": "我在 EnvXX 仓库里 `envxx jdk21 java -version` 报错说 has no java，但 Windows 上装的时候明明成功了。这是怎么回事？怎么修？",
       "expected_output": "指出可能是入口路径不对（macOS bundle 布局 vs Windows bin/），引导查看 entrypoint_candidates 和实际解包结构。",
+      "files": []
+    },
+    {
+      "id": 4,
+      "eval_name": "switch-runtime-version",
+      "prompt": "我昨天用 envxx 装了 Python 3.10 和 3.11，现在终端里 python 是 3.10，我想切回 3.11，而且不想重新下载。怎么做？",
+      "expected_output": "用 envxx python3.11 use（或 envxx python list 确认已装版本）切换 PATH，说明不需要重新安装、新开终端生效。",
       "files": []
     }
   ]

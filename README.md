@@ -7,22 +7,22 @@
 跨 Windows、Linux、macOS 的免安装运行时管理器。把官方发布的绿色版下载到同一个目录，按需调用，删掉目录就等于卸载。
 
 ```bash
-envxx python3.11 -m pip install requests
-envxx node22 -v
+envxx python3.11 install   # 装好后 python、pip 直接可用
+envxx node22 install       # npm、npx 同样出现在 PATH 上
 envxx go1.27 version
 envxx claude
 ```
 
-没有安装向导，不写注册表，卸载后不留残留目录。
+没有安装向导，不写注册表。运行时装完自动进 PATH（`envxx use` 切换版本），应用用 `envxx <name>` 调用，`envxx path --remove-all` 加上删目录就是卸载，不留残留。
 
 ## 为什么做这个
 
 配一台新机器意味着一件事：下载 Python、Node、Go 和 JDK，每个都认准架构，解压到某个地方，再把 PATH 配好。换下一台机器，同样的活再来一遍。
 
-EnvXX 把这件事做一次，产物放在 `~/.envxx`。每个工具都是上游官方构建，没有二次打包；每个版本独占一个目录，多个版本可以并存。
+EnvXX 把这件事做一次，产物放在 `~/.envxx`。每个工具都是上游官方构建，没有二次打包；每个版本独占一个目录，多个版本可以并存，用 `envxx <tool><ver> use` 选择哪个在 PATH 上。
 
 ```bash
-rm -rf ~/.envxx   # 卸载完成
+envxx path --remove-all && rm -rf ~/.envxx   # 卸载完成
 ```
 
 ## 安装
@@ -69,6 +69,8 @@ envxx rust1.91 cargo --version
 ```
 
 工具名和版本连在一起写：`python3.11`、`node22`、`go1.27`、`jdk21`、`rust1.91`。别名也认：`golang1.27`、`java21`、`temurin21`、`nodejs22`、`rustc1.91`。
+
+显式 `install` 会把该版本放到 PATH 最前面，下一次新开的终端里 `python` 就是它；同一工具再装别的版本会替换掉旧条目，已装版本仍保留在磁盘上，`envxx python3.10 use` 随时切回。
 
 ## 支持的工具
 
@@ -120,8 +122,9 @@ envxx rust1.91 cargo --version
 envxx <tool> search            # 远端有哪些版本
 envxx <tool> search --all      # 完整历史（默认每个版本线只显示最新补丁）
 envxx <tool> list              # 本地已下载
-envxx <tool> install 3.11.9    # 只下载不运行
+envxx <tool> install 3.11.9    # 只下载不运行（运行时会进 PATH）
 envxx <tool> install -U        # 忽略本地下载缓存，重新查询最新版
+envxx <tool> use 3.11          # 切换 PATH 指向的版本（仅运行时）
 envxx <tool> update            # 升到最新（应用类）
 envxx <tool> where             # 入口的绝对路径
 envxx <tool> uninstall 3.11.18 # 删除某个版本（应用类可简写 rm）
@@ -139,6 +142,8 @@ envxx python3.12 list          # 版本无意义，等同 envxx python list
 
 `install` 和第一次运行会先看 `downloads/`：运行时的归档文件名里已经带版本，命中就跳过版本查询和下载，直接解压。想检查远端有没有更新的补丁，用 `-U` / `--update` 绕过缓存；否则 `envxx python3.10` 在有 3.10 缓存时不会去问远端。
 
+`uninstall` 删掉的如果正好是 PATH 上那个版本，会自动切到剩下的最新版本；一个都不剩就把它从 PATH 摘掉。
+
 ### 运行工具
 
 没装的版本会在第一次调用时自动下载：
@@ -146,6 +151,8 @@ envxx python3.12 list          # 版本无意义，等同 envxx python list
 ```bash
 envxx python3.11 script.py     # 需要时先装 3.11，再执行
 ```
+
+这种隐式下载不会改 PATH（跑个脚本不等于要把版本设为默认），只会提示 `envxx python3.11 use`；`install` 和 `use` 才是改 PATH 的两个动作。
 
 应用直接写名字：
 
@@ -176,21 +183,50 @@ envxx run python@3.11:pip --version
 envxx run node@22:npm --version
 ```
 
-### 不用每次写 envxx
+### 装完直接用
+
+运行时装好后，它的目录会自动加到用户级 PATH 的最前面，新开的终端里直接就是命令：
 
 ```bash
-envxx python3.10 set-path      # 生成 ~/.envxx/bin/python3.10.exe，并把 bin 目录加进 PATH
+envxx python3.10 install       # -> ~/.envxx/runtime/python/3.10.22
+python -c "import sys; print(sys.version)"
+pip install requests
 ```
 
-之后新开的终端里直接 `python3.10 script.py`。`envxx bin` 列出已生成的所有命令。
+具体加哪些目录由每个工具声明的入口决定：
 
-`set-path` 会检查 `~/.envxx/bin` 是否在 PATH 上，不在就自动加进去（已在则不动），不需要再手动跑一次 `envxx set-path ~/.envxx/bin`。
+| 工具 | Windows | Linux / macOS |
+| --- | --- | --- |
+| Python | `runtime/python/<ver>`、`.../Scripts` | `runtime/python/<ver>/bin` |
+| Node.js | `runtime/node/<ver>` | `runtime/node/<ver>/bin` |
+| Go | `runtime/go/<ver>/bin` | 同左 |
+| JDK | `runtime/jdk/<ver>/bin` | `bin`；macOS 是 `Contents/Home/bin` |
+| Rust | `runtime/rust/<ver>/bin` | 同左 |
 
-目录默认加在**最前面**，刚加进去的应该优先；放末尾用 `--append`。已经存在的条目不动，重复执行是幂等的。
+同一个工具只有一个版本能占用 `python`、`node` 这些命令名，所以**最后一次安装或 `use` 的版本生效**：装 3.11 会把 3.10 的目录从 PATH 里换掉，不会同时留下两份。已安装的其它版本仍在磁盘上，切换用：
 
-摘掉一个目录用 `envxx unset-path <dir>`（等价于 `envxx set-path <dir> --remove`）。
+```bash
+envxx python3.10 use           # 把已安装的 3.10 设为当前版本
+envxx python list              # 标出哪个版本 (on PATH)
+```
 
-启动器永远指向全局 store。PATH 是机器级的，指向项目里的副本会在项目删除后失效，所以项目内执行 `set-path` 会直接报错。`--remove` 用来删除。
+只有显式 `install` 和 `use` 会改 PATH。第一次运行时才下载的版本不改 PATH，只提示一条 `envxx python3.11 use`；`ENVXX_HOME` 被设置时也不改（那是沙箱或 CI，不该动真实环境）。
+
+应用（claude、dufs、marktext……）不进 PATH：它们的入口文件名不一定等于命令名（MobaXterm 的程序叫 `MobaXterm_Personal_26.6.exe`），继续用 `envxx claude` 调用。
+
+管理这些条目：
+
+```bash
+envxx path                     # 列出 PATH，标出哪些目录属于哪个运行时
+envxx path -s                  # 系统级 PATH
+envxx path --sync              # 按已安装的版本重建（手工删过目录、或迁移机器后）
+envxx path --remove-all        # 一次性摘掉所有 envxx 管理的目录
+envxx path --clean             # 清理 2.x 遗留的 ~/.envxx/bin
+```
+
+`envxx set-path <dir>` / `envxx unset-path <dir>` 仍然可以手动增删任意目录，跟运行时自动管理是两回事。
+
+PATH 是机器级的：`rm -rf ~/.envxx` 之前先跑 `envxx path --remove-all`，否则会留下指向不存在目录的条目。
 
 ### 更新 envxx 自己
 
@@ -218,142 +254,43 @@ Windows 上正在运行的 exe 不能覆盖，但可以改名：旧文件先挪�
 ### 环境变量
 
 ```bash
+envxx env                      # 用户级环境变量（默认）
+envxx env -u                   # 同上，显式写 --user
+envxx env -s                   # 系统级（machine）环境变量；只在 Windows 有
+envxx path                     # 用户级 PATH，标出哪些目录由 envxx 管理
+envxx path -s                  # 系统级 PATH
 envxx set-env FOO bar          # 用户级：Windows 写注册表，其他平台写 shell rc
 envxx unset-env FOO            # 删除（等价 set-env FOO --unset）
 envxx set-env FOO --unset      # 旧写法，仍然可用
 envxx set-env --list           # 看 envxx 设过哪些
 ```
 
-`PATH` 会被拒绝——整条替换会丢掉其他所有条目，请用 `set-path`。每次写入前旧值备份到 `~/.envxx/.backup/`。
+`env` / `path` 只读，`-s` / `--sys` / `--system` 切到系统级；读取不需要管理员，写入（`set-env --system`、`set-path --system`）才需要。
+
+Windows 上两者展示的是注册表里的完整内容。POSIX 的 shell 环境是在启动时由 rc 文件拼出来的，文件本身没法描述别的程序设了什么，所以那里 `env` 只列 envxx 写入的变量，`path` 只列 envxx 写进 PATH 块的目录，并会注明这一点。
+
+`PATH` 会被拒绝——整条替换会丢掉其他所有条目，请用 `set-path`。每次写入前旧值备份到 `~/.envxx/.backup/`。POSIX 上 envxx 只维护一个带标记的块（`# >>> envxx: PATH >>>`），块外的 PATH 内容原样保留。
 
 改动对新终端生效，已开的终端保留旧环境；命令会打印免重开的刷新方法。
 
-### 项目级运行时
+### 一个 store
 
-运行时默认装到当前目录：在仓库里跑一次 `envxx python3.11 install`，`./.envxx/` 就出现了，不用先初始化。
-
-```bash
-cd my-project
-envxx python3.11 install        # -> ./.envxx/runtime/python/3.11.18
-envxx python3.11 script.py      # 用的就是这一份
-```
-
-安装时先向上找：父目录已经有 `.envxx` 就直接用它，所以从 `src/deep/` 里安装仍然落在仓库根上，不会在每个子目录各长一个 store。查找在两个地方停：家目录（它本身就是全局 store）和第一个含 `.git` 的目录（一个放满仓库的目录不该被下面所有仓库共用）。
-
-只有运行时能项目级。应用是机器级的——没有理由每个仓库带一份自己的文本编辑器，所以 `envxx claude install` 永远装进 `~/.envxx`。
-
-```
-my-project/.envxx/
-├── runtime/
-└── .project
-```
-
-`downloads/` 和 `cache/` 不进项目目录：同一个 20 MB 的 CPython 包不该每个仓库下一遍。
-
-查找顺序：`ENVXX_HOME` → 向上找到的 `.envxx`（仅运行时）→ `~/.envxx`。`ENVXX_HOME` 排最前是因为它每次调用都显式指定；CI 里设了它就不会被仓库里的 `.envxx` 带偏，也不会新建项目 store。
-
-只有带 `.project` 标记的目录才算项目 store，一个碰巧叫 `.envxx` 的目录会被忽略：安装会报错退出，不会往别人的目录里塞东西。
-
-建 store 时如果当前目录已有 `.gitignore`，会追加一行 `.envxx/`；没有则不新建文件，只提示一句。
-
-### 全局装
-
-`-g` / `--global` 是全局的意思，写在工具名前或后都认：
-
-```bash
-envxx python3.11 install -g      # 装进 ~/.envxx
-envxx -g python3.11 script.py    # 用全局那份跑，不管项目里装了什么
-```
-
-`-g` 只在参数开头的位置识别。再往后它就属于工具本身了（`node -g` 是 node 的 flag），EnvXX 不改写要透传的参数。
-
-run 的优先级是：项目里有就用项目（那是显式安装的意图，`pip install` 的包都在里面），项目没有再用全局，两边都没有才装进项目。想强制用全局的 `envxx python3.11 -g` 会跳过前两步。
-
-`list` 会同时列出两个 store，用 `store` 一列标出来源；`list -g` 只看全局。
-
-### 项目环境（`envxx.toml`）
-
-不想记“这个仓库装过哪个版本”，就把它写下来：
-
-```bash
-envxx init                       # 从版本文件或 --python 等生成 envxx.toml，不安装
-envxx sync --import              # 同上，并立即安装
-envxx sync                       # 安装运行时 + 原生包管理器依赖，写 envxx.lock
-envxx sync --locked --offline    # CI：严格按 lock，只用已缓存的东西
-envxx status                     # 运行时 + 依赖锁的漂移状态
-envxx status --json              # 同样的状态，机器可读
-envxx exec -- pytest -q          # 在项目环境里跑命令
-envxx task test                  # 跑 [tasks] 里的任务
-envxx shell                      # 进入项目环境的子 shell
-```
-
-```toml
-# envxx.toml
-[project]
-name = "myapp"
-
-[runtime]
-python = "3.11"
-node = "22"
-go = "1.27"
-jdk = "21"
-rust = "1.91"
-
-[python]
-manager = "auto"          # auto | pip | uv
-requirements = "requirements.txt"
-
-[node]
-manager = "auto"          # auto | npm | pnpm | yarn | bun
-
-[env]
-APP_ENV = "dev"
-
-[tasks]
-test = "pytest -q"
-lint = { cmd = "ruff check .", env = { RUFF_CACHE_DIR = ".envxx/ruff" } }
-```
-
-- `envxx.lock` 只锁运行时精确版本和原生 lock 文件的 sha256；`uv.lock`、`package-lock.json`、`Cargo.lock`、`go.sum` 仍然是包依赖的唯一真相。`envxx.toml` 和 `envxx.lock` 都提交，`.envxx/` 忽略。
-- `sync` 先看项目里已安装的匹配版本，再看 `downloads/` 的缓存；都没有才查远端。想检查新补丁用 `envxx lock -U` / `envxx sync -U`。
-- `--locked` 发现 manifest、运行时锁或原生 lock 的 sha256 不一致会直接失败，适合 CI。
-- `envxx.lock` 目前按当前平台解析版本；换到另一个平台时，如果该版本在该平台不存在，`sync` 会明确报错，而不是悄悄换版本。
-- `exec` 只把**项目 store** 放到 PATH 最前面，不会偷偷用全局版本；缺的运行时版本会先补装。
-- 项目级 runtime 本身就是一个隔离环境：`envxx python3.11 pip install X` 装进项目 runtime 的 `site-packages`，不创建 venv，也不需要 `.venv`。
-- Python 依赖：`requirements.txt` 用 pip；有 `uv.lock` 时用 uv（`uv export --frozen` + `uv pip sync`），不会创建 `.venv`；只有 `pyproject.toml` 时用 uv 生成 `uv.lock` 再同步。
-- Node 依赖：自动识别 `package-lock.json` / `pnpm-lock.yaml` / `yarn.lock` / `bun.lock`，默认使用 frozen/locked 安装。
-- Go：`go mod download` + `go mod verify`，并设置 `GOTOOLCHAIN=local`，不让 Go 自己下载另一个版本。
-- Rust：`cargo fetch`，`--locked` 时加 `--locked`。
-- JDK：有 `pom.xml`/`build.gradle` 时调用 Maven/Gradle wrapper 解析依赖；`exec`/`task` 会设置 `JAVA_HOME`。
-- 依赖锁的 sha256 记录在 `envxx.lock` 的 `[packages.*]` 下；`status` 会显示 `ok` / `changed` / `no native lock` 等状态。
-- monorepo 目前按“最近的一个 `envxx.toml`”工作，`.envxx` 可以共用仓库根的那一份；没有每包 venv，同一个 Python runtime 的依赖会被多个包共享。需要完全隔离的依赖时，拆成独立仓库或等 workspace 支持。
-
-### `init` 和 `sync --import`
-
-`envxx init` 只生成 `envxx.toml`：
-
-```bash
-envxx init                                  # 从 .python-version、.nvmrc、go.mod 等检测
-envxx init --python 3.11 --node 22          # 没有版本文件时显式指定
-envxx init --force                          # 覆盖已有 envxx.toml
-```
-
-它**不创建 `.envxx`、不安装运行时、不写 lock**；下一步是 `envxx sync`。`envxx sync --import` 等价于 `init` + `sync`。
-
-旧的“`init` 创建项目 store”已经删除：现在安装 runtime 会自动创建 `.envxx`。老 store 带着 `.project` 标记，新逻辑会直接把它当成已存在的项目 store，不需要迁移。老版本用平铺的 `tools/` 目录，第一次运行新版本时自动迁移：运行时进 `runtime/`，应用进 `app/`。
+所有东西都在 `~/.envxx`，没有项目级副本，也没有 `-g`：在任何目录里安装都装进同一个 store，新开的终端里立刻可用。想换位置用 `ENVXX_HOME`，它把整个 store 指到别处（沙箱、CI），这时 PATH 不会被改动。
 
 ## 存储
 
 ```
 ~/.envxx/
-├── runtime/      python、node、go、jdk、rust
-├── app/          claude、dufs、git、vscode……
-├── downloads/    下载缓存，支持断点续传，跨项目共用
+├── runtime/      python、node、go、jdk、rust（会出现在 PATH 上）
+├── app/          claude、dufs、marktext……（用 envxx <tool> 调用）
+├── downloads/    下载缓存，支持断点续传
 ├── cache/        远端版本列表，缓存、过期后条件请求验证
+├── .backup/      每次改环境变量或 PATH 前的旧值
+├── .update/      self-update 的临时解包目录
 └── .locks/       并发安装时的锁
 ```
 
-`ENVXX_HOME` 可以改位置。
+`ENVXX_HOME` 可以改位置。2.x 的 `bin/`（启动器 shim）已经移除：每次启动会自动把 `~/.envxx/bin` 从 PATH 摘掉并删除该目录（目录被占用的旧启动器留到下次），`envxx path --clean` 可以手动再跑一次。
 
 ## 行为说明
 
@@ -484,7 +421,7 @@ pip install -e ".[dev]"
 python -m pytest -q
 ```
 
-平台相关代码（shim 格式、shell rc 文件、注册表、桌面打开方式）只有真跑在对应系统上才会走到。本机只能覆盖一个平台，所以有一套交叉开关：
+平台相关代码（shell rc 文件、注册表、桌面打开方式）只有真跑在对应系统上才会走到。本机只能覆盖一个平台，所以有一套交叉开关：
 
 ```bash
 PYTHONPATH=tests python -m pytest -q -p cross_platform --cross-platform=linux
@@ -492,13 +429,7 @@ PYTHONPATH=tests python -m pytest -q -p cross_platform --cross-platform=linux
 
 三种取值：`windows`、`linux`、`macos`。CI 在 Ubuntu 和 Windows 上各跑一遍，本地的 `--cross-platform` 用于在推送前确认另一半。
 
-加工具只需写一个 provider 并注册，命令行解析是注册表驱动的，不用改。步骤见 `skills/envxx/references/adding-a-provider.md`。
-
-Windows 的启动器 shim 是一个编译好的二进制，提交在 `envxx/data/` 下。改动 `scripts/shim/shim.c` 后需要重新编译：
-
-```bash
-cmd //c scripts/shim/build.bat
-```
+加工具只需写一个 provider 并注册，命令行解析是注册表驱动的，不用改。运行时只要声明 `entrypoints`，装好后进 PATH 的目录会从入口所在位置自动推导（`Provider.path_directories`），不需要额外配置。步骤见 `skills/envxx/references/adding-a-provider.md`。
 
 ## 发布
 

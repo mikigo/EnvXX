@@ -440,3 +440,38 @@ def test_runtimes_recover_cached_versions_from_archive_names(win):
     # a partial Rust set is not installable offline
     partial = {"rustc-1.100.1-x86_64-pc-windows-gnu.tar.xz"}
     assert RustProvider(win).cached_plans(partial) == {}
+
+# -- PATH directories per runtime --------------------------------------------
+@pytest.mark.parametrize(
+    "tool,platform,parts",
+    [
+        ("python", "windows", [(), ("Scripts",)]),
+        ("python", "linux", [("bin",)]),
+        ("node", "windows", [()]),
+        ("node", "linux", [("bin",)]),
+        ("go", "windows", [("bin",)]),
+        ("jdk", "windows", [("bin",)]),
+        ("jdk", "macos", [("Contents", "Home", "bin")]),
+        ("rust", "windows", [("bin",)]),
+        ("rust", "linux", [("bin",)]),
+    ],
+)
+def test_a_runtime_declares_the_directories_that_make_it_runnable(
+    tool, platform, parts, tmp_path, monkeypatch
+):
+    """The PATH entries come from where the entrypoints live, not a hand table.
+
+    python on Windows needs its root (python.exe) and Scripts/ (pip);
+    everywhere else bin/ holds both. macOS keeps JDK's bundle layout.
+    """
+    from envxx import store
+    from envxx.platforms import Platform
+    from envxx.providers import provider_types
+
+    monkeypatch.setenv(store.HOME_ENV, str(tmp_path / "home"))
+    provider = provider_types()[tool](Platform(platform, "x64"))
+    root = store.version_dir(tool, "1.2.3", kind="runtime")
+
+    assert provider.path_directories("1.2.3") == [
+        root.joinpath(*suffix) for suffix in parts
+    ]

@@ -8,7 +8,7 @@ from pathlib import Path
 
 from rich.console import Console
 
-from . import archive, http, store
+from . import archive, envvars, http, store
 from .errors import InstallError
 from .providers import Provider
 from .providers.spec import Asset, InstallPlan
@@ -83,20 +83,13 @@ def install(
     version: str,
     *,
     quiet: bool = False,
-    scope: str | None = None,
     update: bool = False,
-    project_root: Path | None = None,
 ) -> Path:
     """Install a version and return its directory. No-op if already present.
 
-    'scope' is 'project', 'global', or None for the rule that applies to this
-    kind of tool: a runtime installs into the project (creating its store when
-    there is none), an application always into the global store. Deciding it
-    here as well as in the CLI keeps a provider caller honest.
-
-    'project_root' is the directory a manifest addressed the install from. A
-    sync run from a subdirectory must land in the project's store, not in a
-    new .envxx next to the subdirectory; None keeps the cwd rule.
+    Everything lands in the one store under the user's home; there is no
+    project-local form any more, so a runtime installed from inside a
+    checkout is still usable from anywhere.
 
     'update' ignores archives already in downloads/ and asks the provider's
     catalogue for the plan. Without it, a complete cached archive is installed
@@ -110,15 +103,14 @@ def install(
     would keep saying nothing is wrong and the launch would keep failing.
     """
     tool = provider.spec.name
-    # runtimes may live in a project store; applications never do
     kind = provider.spec.kind
-    if scope is None:
-        scope = "project" if kind == "runtime" else "global"
-    if kind != "runtime":
-        # an application has no project form; accepting the flag and ignoring
-        # it beats failing a command whose intent is unambiguous
-        scope = "global"
-    scoped = scope == "project" and not os.environ.get(store.HOME_ENV)
+
+    # A complete install is recognized before the catalogue is asked, so a
+    # repeat install costs no metadata request and no download.
+    target = store.version_dir(tool, version, kind=kind)
+    if _is_complete(provider, version, target):
+        _activate(provider, version, quiet=quiet)
+        return target
 
     names = _download_names()
     plan = None if update else _cached_plan(provider, version, names)
@@ -132,21 +124,6 @@ def install(
     if plan.download_only:
         return _fetch_installer(provider, plan, quiet=quiet)
 
-    if scoped:
-        # install is what creates a project store now that 'init' is gone
-        root, created = store.ensure_project(project_root)
-        if created:
-            note = _note_created_project(root)
-            if not quiet and note:
-                console.print(f"[dim]{note}[/dim]")
-
-    target = (
-        store.install_root(kind, scoped, start=project_root) / kind / tool / version
-        if kind == "runtime"
-        else store.version_dir(tool, version, kind=kind, scoped=False)
-    )
-    if _is_complete(provider, version, target):
-        return target
     if target.is_dir():
         if not quiet:
             console.print(
@@ -154,10 +131,11 @@ def install(
             )
         store.remove_path(target)
 
-    store.ensure_dirs(scoped=scoped, start=project_root)
+    store.ensure_dirs()
     with store.install_lock(tool, version):
         # another process may have finished while we waited
         if _is_complete(provider, version, target):
+            _activate(provider, version, quiet=quiet)
             return target
         if target.is_dir():
             store.remove_path(target)
@@ -218,7 +196,40 @@ def install(
             f"[green]installed[/green] {tool} {version} -> "
             f"{store.display_path(target)}"
         )
+    _activate(provider, version, quiet=quiet)
     return target
+
+
+def _activate(provider: Provider, version: str, *, quiet: bool = False) -> bool:
+    """Put this version's directories on PATH, replacing older ones.
+
+    Only runtimes are activated. An application has a launcher file but no
+    command name that belongs on PATH ('xterm' ships
+    MobaXterm_Personal_26.6.exe), so it stays behind 'envxx <tool>'.
+
+    Returns whether PATH changed. A failed write is reported, never raised:
+    the install itself succeeded and the launch command still works.
+    """
+    if provider.spec.kind != "runtime" or provider.spec.installer:
+        return False
+
+    directories = provider.path_directories(version)
+    root = store.tool_dir(provider.spec.name, kind=provider.spec.kind)
+    try:
+        changed = envvars.activate_tool_paths(root, directories)
+    except OSError as exc:
+        if not quiet:
+            console.print(f"[yellow]could not update PATH:[/yellow] {exc}")
+        return False
+
+    if changed and not quiet:
+        joined = ", ".join(store.display_path(path) for path in directories)
+        console.print(f"[dim]PATH now points at {joined}[/dim]")
+        console.print(
+            "[dim]already-open terminals keep their old PATH; "
+            "open a new one to use it[/dim]"
+        )
+    return changed
 
 
 def _fetch_installer(provider: Provider, plan, *, quiet: bool) -> Path:
@@ -245,7 +256,13 @@ def _fetch_installer(provider: Provider, plan, *, quiet: bool) -> Path:
     if dest.is_file() and expected and http.sha256_file(dest) != expected.lower():
         dest.unlink()
     if not dest.is_file():
-        http.download(asset.url, dest, expected=expected, show_progress=not quiet)
+        http.download(
+            asset.url,
+            dest,
+            expected=expected,
+            show_progress=not quiet,
+            ref=asset.mirror_ref,
+        )
 
     if not quiet:
         # the absolute path, not the store-relative one: this is meant to be
@@ -259,16 +276,15 @@ def _fetch_installer(provider: Provider, plan, *, quiet: bool) -> Path:
 def _host() -> str:
     """Which desktop convention this process is running under.
 
-    Indirected for the same reason as shims._is_windows: os.name cannot be
-    patched in a test on Windows without breaking pathlib, so leaving the
-    comparison inline means the two non-Windows branches are unreachable on a
-    Windows host and the Windows branch is unreachable on the Ubuntu runner.
-    That asymmetry is invisible until CI runs.
+    Indirected so the two non-Windows branches are reachable in a test on any
+    host: os.name cannot be patched without breaking pathlib, and leaving the
+    comparison inline makes half the branches unreachable on the host that
+    runs the suite.
     """
-    if os.name == "nt":
-        return "windows"
     if sys.platform == "darwin":
         return "macos"
+    if sys.platform.startswith("win"):
+        return "windows"
     return "linux"
 
 
@@ -315,37 +331,6 @@ def launch_installer(path: Path, *, quiet: bool) -> bool:
         "[dim]the installer window is open; finish or close it when ready[/dim]"
     )
     return True
-
-
-def _note_created_project(root: Path) -> str:
-    """Announce a store that appeared as a side effect of installing.
-
-    Silence here would be the worst part of dropping 'init': a runtime and a
-    directory would show up in someone's checkout with no explanation. The
-    .gitignore line is added when the file is already there, and mentioned
-    rather than created when it is not.
-    """
-    message = f"created {store.display_path(root)} for this project"
-    parent = root.parent
-    gitignore = parent / ".gitignore"
-    if not gitignore.is_file():
-        return message + " (no .gitignore here; consider adding .envxx/)"
-    try:
-        text = gitignore.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return message
-    if store.PROJECT_DIR in {
-        line.strip().rstrip("/") for line in text.splitlines() if line.strip()
-    }:
-        return message
-    try:
-        prefix = "" if not text or text.endswith("\n") else "\n"
-        gitignore.write_text(
-            f"{text}{prefix}{store.PROJECT_DIR}/\n", encoding="utf-8"
-        )
-    except OSError:
-        return message + f" (could not add .envxx/ to {gitignore.name})"
-    return message + f" (added .envxx/ to {gitignore.name})"
 
 
 def _is_complete(provider: Provider, version: str, target: Path) -> bool:

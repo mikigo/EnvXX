@@ -105,28 +105,13 @@ class Provider(ABC):
             return [relpath + self.platform.exe_suffix, relpath]
         return [relpath]
 
-    def entrypoint_path(
-        self,
-        version: str,
-        name: str | None = None,
-        *,
-        scope: str | None = None,
-    ) -> Path:
-        """Where an entry point lives inside a version directory.
-
-        'scope' is 'project', 'global' or None. None means the cwd decides,
-        which is right for a command run inside a checkout. A caller that
-        resolved a version in a store it already knows -- run() after picking
-        the project copy over the global one -- must pass that scope
-        explicitly, or the lookup searches the other store and reports the
-        executable missing. A shim passes 'global': PATH outlives any one
-        checkout, so its target must be the machine-wide install.
-        """
+    def entrypoint_path(self, version: str, name: str | None = None) -> Path:
+        """Where an entry point lives inside a version directory."""
         from .. import store
 
         entry: EntryPoint = self.spec.entrypoint(name)
         root = store.version_dir(
-            self.spec.name, version, kind=self.spec.kind, scope=scope
+            self.spec.name, version, kind=self.spec.kind
         )
         candidates = self.entrypoint_candidates(entry.name, version)
         for relpath in candidates:
@@ -135,9 +120,7 @@ class Provider(ABC):
                 return path
         return root / candidates[0]
 
-    def script_path(
-        self, version: str, name: str, *, scope: str | None = None
-    ) -> Path | None:
+    def script_path(self, version: str, name: str) -> Path | None:
         """A console script that pip (or a package manager) left in the version dir.
 
         'envxx python3.11 envxx' after 'envxx python3.11 pip install -e .' is
@@ -151,7 +134,7 @@ class Provider(ABC):
         from .. import store
 
         root = store.version_dir(
-            self.spec.name, version, kind=self.spec.kind, scope=scope
+            self.spec.name, version, kind=self.spec.kind
         )
         for sub in self.spec.script_dirs:
             for suffix in self.platform.script_suffixes:
@@ -159,6 +142,30 @@ class Provider(ABC):
                 if path.is_file():
                     return path
         return None
+
+    def path_directories(self, version: str) -> list[Path]:
+        """The directories on PATH that make this version's commands resolvable.
+
+        Derived from where the declared entrypoints live, so each provider
+        does not restate what its archive already says: python gets its root
+        and Scripts/ (or bin/), node its root, go and rust bin/, and the macOS
+        JDK its Contents/Home/bin. The parent directory is used even when the
+        launcher itself is absent: pip creates Scripts/ later, and the PATH
+        entry is harmless until it exists.
+        """
+        from .. import store
+
+        root = store.version_dir(self.spec.name, version, kind=self.spec.kind)
+        directories: list[Path] = []
+        seen: set[Path] = set()
+        for entry in self.spec.entrypoints:
+            for relpath in self.entrypoint_candidates(entry.name, version):
+                directory = (root / relpath).parent
+                if directory in seen:
+                    continue
+                seen.add(directory)
+                directories.append(directory)
+        return directories
 
     def module_fallback(self, name: str | None = None) -> tuple[str, str] | None:
         """(launcher entrypoint, module) to use when no launcher file exists.
@@ -208,7 +215,11 @@ class Provider(ABC):
         stable = [info.version for info in infos if info.channel != "prerelease"]
         # explicit prerelease queries (3.16.0a2) still get a chance
         has_suffix = any(ch.isalpha() for ch in query)
-        pools = [stable, self.available_versions()] if not has_suffix else [self.available_versions()]
+        pools = (
+            [stable, self.available_versions()]
+            if not has_suffix
+            else [self.available_versions()]
+        )
 
         for pool in pools:
             match = best_match(pool, query)

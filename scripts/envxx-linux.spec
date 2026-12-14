@@ -2,9 +2,9 @@
 #
 # The Windows and macOS jobs build from the command line and keep doing so:
 # their build is not the one that breaks. Linux needs a spec because the fix
-# is a spec-only API, and because a spec expresses the shim path and the
-# exclusion together instead of through --add-data and --specpath, whose
-# interaction already cost this project a release.
+# is a spec-only API, and because a spec expresses it together with the
+# entry point instead of through --add-data and --specpath, whose interaction
+# already cost this project a release.
 #
 # Why exclude system libraries: PyInstaller collects every shared object
 # reachable from the extensions, including ones that live in /usr/lib and are
@@ -27,13 +27,11 @@
 # binary. 'exclude_system_libraries' keeps anything matching '*python*'.
 import os
 
-shim = os.path.join(SPECPATH, "..", "envxx", "data", "envxx-shim.exe")
-
 a = Analysis(
     [os.path.join(SPECPATH, "..", "envxx", "__main__.py")],
     pathex=[os.path.join(SPECPATH, "..")],
     binaries=[],
-    datas=[(shim, "envxx/data")],
+    datas=[],
     hiddenimports=["envxx"],
     hookspath=[],
     hooksconfig={},

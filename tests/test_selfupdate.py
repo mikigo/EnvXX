@@ -573,7 +573,9 @@ def test_machine_readable_commands_get_no_hint(monkeypatch):
         selfupdate, "notice", lambda: pytest.fail("'where' output is copied verbatim")
     )
     _print_update_notice(["where"])
-    _print_update_notice(["bin"])
+    _print_update_notice(["path"])
+    _print_update_notice(["python", "where"])
+    _print_update_notice(["python", "path"])
 
 
 def test_the_hint_names_the_command_that_fixes_it(monkeypatch):
