@@ -49,7 +49,19 @@ jobs:
           fi
           echo "tag and __version__ agree on $tag"
 
-      - run: python -m pytest -q
+      # Failure details are the one thing the web log does not expose to an
+      # unauthenticated reader, while annotations are. The full output is
+      # still printed; this only adds the failing test ids as annotations so
+      # a local run is not the only way to see them.
+      - name: run tests
+        shell: bash
+        run: |
+          if ! python -m pytest -q; then
+            python -m pytest -q --tb=no 2>&1 | grep -E "^(FAILED|ERROR)" | while read -r line; do
+              echo "::error title=pytest::$line"
+            done
+            exit 1
+          fi
 
   build:
     needs: test

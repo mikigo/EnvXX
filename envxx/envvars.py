@@ -80,6 +80,21 @@ def _reject_path_name(name: str) -> None:
         )
 
 
+def _path_module():
+    """Path rules for the platform being handled, not the host running envxx.
+
+    ntpath and posixpath differ in exactly the places this module cares
+    about: ntpath folds case and treats both separators as separators,
+    posixpath does neither. Using os.path would make 'C:/Tools' and
+    'c:/tools' compare equal on Windows and not on Linux, which is how a
+    test can pass on one host and fail on the other.
+    """
+    import ntpath
+    import posixpath
+
+    return ntpath if is_windows() else posixpath
+
+
 def expand_entry(value: str) -> str:
     """A PATH entry as an absolute path.
 
@@ -91,14 +106,17 @@ def expand_entry(value: str) -> str:
     expanded = value
     if expanded.startswith("$HOME"):
         expanded = str(Path.home()) + expanded[len("$HOME"):]
-    # native separators: a '$HOME/...' entry is written with '/' for the
-    # shell, but a Windows path shown to a Windows user reads with '\'
-    return os.path.normpath(os.path.expanduser(os.path.expandvars(expanded)))
+    expanded = os.path.expanduser(os.path.expandvars(expanded))
+    # native separators for the reader. Display follows the host, not the
+    # platform being reasoned about: the person looking at the table is on
+    # this machine.
+    return os.path.normpath(expanded)
 
 
 def _normalized(value: str) -> str:
     """A PATH entry in the form two entries can be compared by."""
-    return os.path.normcase(os.path.normpath(expand_entry(value)))
+    module = _path_module()
+    return module.normcase(module.normpath(expand_entry(value)))
 
 
 def _same_path(left: str, right: str) -> bool:
@@ -106,11 +124,36 @@ def _same_path(left: str, right: str) -> bool:
     return _normalized(left) == _normalized(right)
 
 
+def _sep_in(text: str) -> str:
+    """The separator a normalized path actually uses.
+
+    normpath leaves whichever separator was in the string. A Windows path
+    arriving in a Windows-shaped test keeps '\' even when this process runs
+    on a host whose own separator is '/'.
+    """
+    return "\\" if "\\" in text else "/"
+
+
 def _under(value: str, root: str) -> bool:
     """Whether a PATH entry lives inside a directory (e.g. a tool's store)."""
+    return relative_to_root(value, root) is not None
+
+
+def relative_to_root(value: str, root: str) -> str | None:
+    """The part of a PATH entry below root, or None when it is not below it.
+
+    Used to name the version a runtime entry points at, so it has to agree
+    with _under about what 'below' means.
+    """
+    module = _path_module()
     expanded = _normalized(value)
-    target = os.path.normcase(os.path.normpath(str(root)))
-    return expanded == target or expanded.startswith(target + os.sep)
+    target = module.normcase(module.normpath(str(root)))
+    if expanded == target:
+        return ""
+    sep = _sep_in(target)
+    if not expanded.startswith(target + sep):
+        return None
+    return expanded[len(target) + 1:]
 
 
 # ---------------------------------------------------------------------------
@@ -390,11 +433,16 @@ def _literal(path: str) -> str:
     Paths below the home directory are written with $HOME so moving the store
     (or the whole home directory) keeps the entry valid.
     """
-    expanded = os.path.expanduser(path)
-    home = str(Path.home())
-    if os.path.normcase(expanded).startswith(os.path.normcase(home) + os.sep):
-        return "$HOME/" + expanded[len(home) + 1:].replace(os.sep, "/")
-    return expanded.replace(os.sep, "/")
+    # a shell reads '/' as the separator, so both sides are compared in that
+    # form; comparing against Path.home() would otherwise depend on the host
+    # that happens to run the code
+    expanded = os.path.expanduser(path).replace("\\", "/")
+    home = str(Path.home()).replace("\\", "/").rstrip("/")
+    if expanded == home:
+        return "$HOME"
+    if expanded.startswith(home + "/"):
+        return "$HOME" + expanded[len(home):]
+    return expanded
 
 
 def _posix_path_entries() -> list[str]:
@@ -434,6 +482,18 @@ def _posix_write_path(entries: list[str]) -> Path:
 # ---------------------------------------------------------------------------
 def is_windows() -> bool:
     return os.name == "nt"
+
+
+def path_sep() -> str:
+    """The PATH separator of the platform being handled.
+
+    ';' on Windows and ':' elsewhere. Read through is_windows() rather than
+    os.pathsep so the separator always agrees with the code deciding which
+    platform it is on: a test or the cross-platform plugin can claim Windows
+    while the process runs on Linux, where os.pathsep would be ':' and a
+    'C:/...' entry would be split at its drive letter.
+    """
+    return ";" if is_windows() else ":"
 
 
 def supports_system_scope() -> bool:
@@ -506,11 +566,11 @@ def read_path(system: bool = False) -> str:
     """
     if is_windows():
         return _win_read(_PATH_NAME, system) or ""
-    return os.pathsep.join(_posix_path_entries())
+    return path_sep().join(_posix_path_entries())
 
 
 def _split_path(value: str) -> list[str]:
-    return [part for part in value.split(os.pathsep) if part]
+    return [part for part in value.split(path_sep()) if part]
 
 
 def set_path(
@@ -536,7 +596,7 @@ def set_path(
     _snapshot("path", _PATH_NAME, current)
     if is_windows():
         entries = [*entries, expanded] if append else [expanded, *entries]
-        _win_write(_PATH_NAME, os.pathsep.join(entries), system)
+        _win_write(_PATH_NAME, path_sep().join(entries), system)
         _win_broadcast()
     else:
         entries = [*entries, _literal(expanded)] if append else [
@@ -557,7 +617,7 @@ def remove_path(directory: str, system: bool = False) -> bool:
 
     _snapshot("path", _PATH_NAME, current)
     if is_windows():
-        _win_write(_PATH_NAME, os.pathsep.join(kept), system)
+        _win_write(_PATH_NAME, path_sep().join(kept), system)
         _win_broadcast()
     else:
         _posix_write_path(kept)
@@ -577,7 +637,7 @@ def _current_entries() -> list[str]:
 
 def _write_entries(entries: list[str]) -> None:
     if is_windows():
-        _win_write(_PATH_NAME, os.pathsep.join(entries), system=False)
+        _win_write(_PATH_NAME, path_sep().join(entries), system=False)
         _win_broadcast()
     else:
         _posix_write_path(entries)
@@ -612,7 +672,8 @@ def activate_tool_paths(root: Path, directories: list[Path]) -> bool:
     )
 
     # compare by meaning, not by spelling: a '$HOME/...' entry and the
-    # absolute path it expands to describe the same directory
+    # absolute path it expands to describe the same directory. zip() alone
+    # would call an empty list equal to the merged one.
     if len(merged) == len(entries) and all(
         _same_path(left, right) for left, right in zip(merged, entries)
     ):

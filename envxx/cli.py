@@ -619,13 +619,13 @@ def _active_version(spec: ToolSpec, *, system: bool = False) -> str | None:
     entries = _path_entries_for(spec, system=system)
     if not entries:
         return None
-    # compare normalized forms: a POSIX entry is written as '$HOME/...' and
-    # the store root is an absolute Windows or POSIX path
+    # the entry is written '$HOME/...' on POSIX and absolute on Windows;
+    # relative_to_root expands both before comparing
     root = store.tool_dir(spec.name, kind=spec.kind)
-    expanded = envvars._normalized(entries[0])
-    root_text = os.path.normcase(os.path.normpath(str(root)))
-    relative = expanded[len(root_text) + 1:] if expanded != root_text else ""
-    return relative.split(os.sep)[0] or None
+    relative = envvars.relative_to_root(entries[0], str(root))
+    if not relative:
+        return None
+    return relative.split(envvars._sep_in(relative))[0] or None
 
 
 def _path_entries_for(spec: ToolSpec, *, system: bool = False) -> list[str]:
@@ -633,7 +633,7 @@ def _path_entries_for(spec: ToolSpec, *, system: bool = False) -> list[str]:
     root = store.tool_dir(spec.name, kind=spec.kind)
     return [
         entry
-        for entry in envvars.read_path(system=system).split(os.pathsep)
+        for entry in envvars.read_path(system=system).split(envvars.path_sep())
         if entry and envvars._under(entry, str(root))
     ]
 
@@ -788,14 +788,15 @@ def path_cmd(
 
 def _managed_owner(entry: str) -> str:
     """'python 3.11.18' when a PATH entry belongs to an envxx runtime."""
-    path = envvars._normalized(entry)
     for spec in tool_specs():
         if spec.kind != "runtime" or spec.installer:
             continue
-        root = envvars._normalized(str(store.tool_dir(spec.name, kind=spec.kind)))
-        if path == root or path.startswith(root + os.sep):
-            version = path[len(root) + 1:].split(os.sep)[0] if path != root else ""
-            return f"{spec.name} {version}".strip()
+        root = store.tool_dir(spec.name, kind=spec.kind)
+        relative = envvars.relative_to_root(entry, str(root))
+        if relative is None:
+            continue
+        version = relative.split(envvars._sep_in(relative))[0] if relative else ""
+        return f"{spec.name} {version}".strip()
     return ""
 
 
@@ -805,7 +806,7 @@ def _print_path_table(*, system: bool) -> None:
     scope = "system" if system else "user"
     # Windows can hand over the whole PATH value; on POSIX the shell builds
     # it at startup, so only the directories envxx wrote are knowable.
-    entries = envvars.read_path(system=system).split(os.pathsep)
+    entries = envvars.read_path(system=system).split(envvars.path_sep())
     entries = [entry for entry in entries if entry]
 
     title = f"{scope} PATH" if envvars.is_windows() else f"{scope} PATH (envxx-managed entries)"

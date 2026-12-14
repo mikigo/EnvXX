@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from envxx import store
+from envxx import envvars, store
 from envxx.cli import _match_selector, _split_target, main
 
 
@@ -1250,7 +1250,7 @@ def test_path_shows_the_whole_path_and_who_manages_each_entry(monkeypatch, capsy
     other = Path(r"C:\Windows")
     monkeypatch.setattr(
         "envxx.cli.envvars.read_path",
-        lambda system=False: os.pathsep.join(
+        lambda system=False: envvars.path_sep().join(
             [str(target), str(target / "Scripts"), str(other)]
         ),
     )

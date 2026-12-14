@@ -38,9 +38,15 @@ def posix(tmp_path, monkeypatch):
 
 @pytest.fixture
 def windows(tmp_path, monkeypatch):
-    """In-memory registry value, so a test can read back what was written."""
+    """In-memory registry value, so a test can read back what was written.
+
+    _expand is bypassed: the tests here use Windows-shaped literals
+    ('C:\\Windows'), and expanding those on a Linux host would resolve them
+    against its cwd. Expansion has its own tests below.
+    """
     values: dict[str, str] = {}
     monkeypatch.setattr(envvars, "is_windows", lambda: True)
+    monkeypatch.setattr(envvars, "_expand", lambda value: str(value))
     monkeypatch.setattr(envvars, "_win_read", lambda name, system=False: values.get(name))
     monkeypatch.setattr(
         envvars, "_win_list", lambda system=False: list(values.items())
@@ -98,28 +104,28 @@ def test_windows_unset_env_removes_only_what_is_there(windows):
 def test_windows_set_path_prepends(windows):
     windows["PATH"] = r"C:\existing"
     envvars.set_path(r"C:\new")
-    assert windows["PATH"].split(os.pathsep)[0] == r"C:\new"
+    assert windows["PATH"].split(envvars.path_sep())[0] == r"C:\new"
 
 
 def test_windows_set_path_append_puts_it_last(windows):
     windows["PATH"] = r"C:\existing"
     envvars.set_path(r"C:\new", append=True)
-    assert windows["PATH"].split(os.pathsep)[-1] == r"C:\new"
+    assert windows["PATH"].split(envvars.path_sep())[-1] == r"C:\new"
 
 
 def test_re_adding_does_not_reorder(windows):
     target = r"C:\mine"
-    windows["PATH"] = os.pathsep.join([r"C:\a", target])
+    windows["PATH"] = envvars.path_sep().join([r"C:\a", target])
 
     expanded, changed = envvars.set_path(target)
 
     assert changed is False
     assert expanded == target
-    assert windows["PATH"] == os.pathsep.join([r"C:\a", target])
+    assert windows["PATH"] == envvars.path_sep().join([r"C:\a", target])
 
 
 def test_windows_remove_path_matches_case_insensitively(windows):
-    windows["PATH"] = os.pathsep.join([r"C:\Tools", r"C:\Windows"])
+    windows["PATH"] = envvars.path_sep().join([r"C:\Tools", r"C:\Windows"])
     assert envvars.remove_path(r"c:\tools") is True
     assert windows["PATH"] == r"C:\Windows"
 
@@ -177,20 +183,20 @@ def test_posix_unset_env_of_a_missing_variable_writes_no_backup(posix, monkeypat
 def test_posix_set_path_prepends(posix):
     envvars.set_path("/opt/a")
     envvars.set_path("/opt/b")
-    assert envvars.read_path().split(os.pathsep) == ["/opt/b", "/opt/a"]
+    assert envvars.read_path().split(envvars.path_sep()) == ["/opt/b", "/opt/a"]
 
 
 def test_posix_set_path_append_puts_it_last(posix):
     envvars.set_path("/opt/a")
     envvars.set_path("/opt/b", append=True)
-    assert envvars.read_path().split(os.pathsep) == ["/opt/a", "/opt/b"]
+    assert envvars.read_path().split(envvars.path_sep()) == ["/opt/a", "/opt/b"]
 
 
 def test_posix_remove_path_removes_the_entry(posix):
     envvars.set_path("/opt/a")
     envvars.set_path("/opt/b")
     assert envvars.remove_path("/opt/a") is True
-    assert envvars.read_path().split(os.pathsep) == ["/opt/b"]
+    assert envvars.read_path().split(envvars.path_sep()) == ["/opt/b"]
     assert envvars.remove_path("/opt/a") is False
 
 
@@ -200,7 +206,7 @@ def test_posix_re_adding_does_not_reorder(posix):
     expanded, changed = envvars.set_path("/opt/a")
     assert changed is False
     assert expanded == "/opt/a"
-    assert envvars.read_path().split(os.pathsep) == ["/opt/b", "/opt/a"]
+    assert envvars.read_path().split(envvars.path_sep()) == ["/opt/b", "/opt/a"]
 
 
 def test_posix_entries_below_home_use_a_variable(posix, tmp_path):
@@ -248,7 +254,7 @@ def test_activate_puts_the_version_first(windows, live_store):
 
     assert envvars.activate_tool_paths(live_store / "runtime" / "python", dirs) is True
 
-    entries = windows["PATH"].split(os.pathsep)
+    entries = windows["PATH"].split(envvars.path_sep())
     assert entries[:2] == [str(dirs[0]), str(dirs[1])]
     assert entries[-1] == r"C:\Windows"
 
@@ -256,12 +262,12 @@ def test_activate_puts_the_version_first(windows, live_store):
 def test_activate_replaces_an_older_version_of_the_same_tool(windows, live_store):
     """Installing 3.11 after 3.10 must not leave two pythons on PATH."""
     old = _runtime_dirs(live_store, "python", "3.10.22", "Scripts")
-    windows["PATH"] = os.pathsep.join(str(p) for p in old)
+    windows["PATH"] = envvars.path_sep().join(str(p) for p in old)
     new = _runtime_dirs(live_store, "python", "3.11.18", "Scripts")
 
     envvars.activate_tool_paths(live_store / "runtime" / "python", new)
 
-    entries = windows["PATH"].split(os.pathsep)
+    entries = windows["PATH"].split(envvars.path_sep())
     assert str(old[0]) not in entries
     assert str(old[1]) not in entries
     assert str(new[0]) in entries
@@ -269,14 +275,14 @@ def test_activate_replaces_an_older_version_of_the_same_tool(windows, live_store
 
 def test_activate_leaves_other_tools_alone(windows, live_store):
     rust = _runtime_dirs(live_store, "rust", "1.100.1", "bin")
-    windows["PATH"] = os.pathsep.join(str(p) for p in rust)
+    windows["PATH"] = envvars.path_sep().join(str(p) for p in rust)
 
     envvars.activate_tool_paths(
         live_store / "runtime" / "python",
         _runtime_dirs(live_store, "python", "3.11.18"),
     )
 
-    entries = windows["PATH"].split(os.pathsep)
+    entries = windows["PATH"].split(envvars.path_sep())
     assert str(rust[0]) in entries
     assert str(rust[1]) in entries
 
@@ -300,7 +306,7 @@ def test_activate_skips_a_pinned_store(windows, home, monkeypatch):
 
 def test_deactivate_removes_the_tool(windows, live_store):
     dirs = _runtime_dirs(live_store, "python", "3.11.18", "Scripts")
-    windows["PATH"] = os.pathsep.join([str(p) for p in dirs] + [r"C:\Windows"])
+    windows["PATH"] = envvars.path_sep().join([str(p) for p in dirs] + [r"C:\Windows"])
 
     assert envvars.deactivate_tool_paths(live_store / "runtime" / "python") is True
     assert windows["PATH"] == r"C:\Windows"
@@ -323,7 +329,7 @@ def test_clean_legacy_bin_removes_the_entry_and_directory(windows, home):
     folder = home / "bin"
     folder.mkdir(parents=True)
     (folder / "python3.10.exe").write_bytes(b"MZ")
-    windows["PATH"] = os.pathsep.join([str(folder), r"C:\Windows"])
+    windows["PATH"] = envvars.path_sep().join([str(folder), r"C:\Windows"])
 
     removed = envvars.clean_legacy_bin()
 
@@ -548,7 +554,7 @@ def test_a_locked_legacy_launcher_does_not_fail_the_cleanup(windows, home, monke
     folder = home / "bin"
     folder.mkdir(parents=True)
     (folder / "python3.10.exe").write_bytes(b"MZ")
-    windows["PATH"] = os.pathsep.join([str(folder), r"C:\Windows"])
+    windows["PATH"] = envvars.path_sep().join([str(folder), r"C:\Windows"])
 
     def locked(path):
         raise PermissionError("in use")
@@ -573,3 +579,44 @@ def test_a_posix_entry_is_displayed_as_an_absolute_path(posix, live_store, monke
     assert all(entry.startswith("$HOME/") for entry in raw), raw
     assert envvars.expand_entry(raw[0]) == str(root / "3.11.18")
     assert envvars.expand_entry(raw[1]) == str(bin_dir)
+
+
+# -- host independence -------------------------------------------------------
+def test_case_folding_follows_the_platform_not_the_host(windows):
+    """The Ubuntu runner failed on this: ntpath folds case, posixpath does not.
+
+    A Windows-shaped test that passed locally was comparing 'C:\Tools' with
+    'c:\tools' through os.path, which folds case only on Windows.
+    """
+    windows["PATH"] = envvars.path_sep().join([r"C:\Tools", r"C:\Windows"])
+
+    assert envvars.remove_path(r"c:\tools") is True
+    assert windows["PATH"] == r"C:\Windows"
+
+
+def test_the_separator_follows_the_platform_not_the_host(monkeypatch, tmp_path):
+    """os.pathsep is ':' on the Ubuntu runner even for a Windows-shaped case."""
+    monkeypatch.setattr(envvars, "is_windows", lambda: True)
+    assert envvars.path_sep() == ";"
+
+    monkeypatch.setattr(envvars, "is_windows", lambda: False)
+    assert envvars.path_sep() == ":"
+
+
+def test_activation_ignores_the_host_path_separator(monkeypatch, windows, live_store):
+    """A Linux host must not splice a Windows PATH apart at its drive letter.
+
+    os.pathsep is ':' on the Ubuntu runner; the entries written for a Windows
+    platform still have to be joined with ';' and split back the same way.
+    """
+    monkeypatch.setattr(envvars, "is_windows", lambda: True)
+    monkeypatch.setattr(envvars, "_expand", lambda value: str(value))
+    root = live_store / "runtime" / "python"
+    dirs = [root / "3.11.18", root / "3.11.18" / "Scripts"]
+
+    # the host's own separator is ':' here, as it is on the runner
+    monkeypatch.setattr("os.pathsep", ":", raising=False)
+    assert envvars.activate_tool_paths(root, dirs) is True
+    written = windows["PATH"]
+    assert written.split(";") == [str(dirs[0]), str(dirs[1])]
+    assert envvars.activate_tool_paths(root, dirs) is False
