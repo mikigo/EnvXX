@@ -192,6 +192,16 @@ class Provider(ABC):
         """
         return []
 
+    def prepare(self, version: str, staging: Path, target: Path) -> None:
+        """Finish the install inside `staging` before it is moved to `target`.
+
+        Runs in the staging directory, so a failure here leaves no half-made
+        version behind. `target` is passed for files that must name their
+        final location (a launcher's interpreter path, for instance), since
+        staging is renamed away. The default does nothing; providers use it
+        for work the upstream archive cannot express.
+        """
+
     # -- execution -------------------------------------------------------
     def augment_args(self, version: str, args: list[str]) -> list[str]:
         """Adjust the argv handed to the launcher before it runs.

@@ -84,6 +84,7 @@ def install(
     *,
     quiet: bool = False,
     update: bool = False,
+    activate: bool = True,
 ) -> Path:
     """Install a version and return its directory. No-op if already present.
 
@@ -95,6 +96,11 @@ def install(
     catalogue for the plan. Without it, a complete cached archive is installed
     directly, so repeating a version works with no metadata request and no
     second download.
+
+    'activate' puts a runtime's directories on PATH, which is what an
+    explicit 'install' is for. A version fetched to run a script passes
+    False: running one script is not a request to make that version the
+    machine-wide default.
 
     A version directory only counts as installed when its entrypoints are
     actually there. An interrupted download, a full disk or a deleted file
@@ -109,7 +115,12 @@ def install(
     # repeat install costs no metadata request and no download.
     target = store.version_dir(tool, version, kind=kind)
     if _is_complete(provider, version, target):
-        _activate(provider, version, quiet=quiet)
+        # idempotent: finishes files a provider adds on top of the archive,
+        # so a version installed before that step existed is repaired by
+        # simply installing it again
+        provider.prepare(version, target, target)
+        if activate:
+            _activate(provider, version, quiet=quiet)
         return target
 
     names = _download_names()
@@ -138,7 +149,9 @@ def install(
     with store.install_lock(tool, version):
         # another process may have finished while we waited
         if _is_complete(provider, version, target):
-            _activate(provider, version, quiet=quiet)
+            provider.prepare(version, target, target)
+            if activate:
+                _activate(provider, version, quiet=quiet)
             return target
         if target.is_dir():
             _retire(target, quiet=quiet)
@@ -185,6 +198,7 @@ def install(
                     )
 
             _verify_entrypoints(provider, version, staging)
+            provider.prepare(version, staging, target)
 
             target.parent.mkdir(parents=True, exist_ok=True)
             if target.exists():
@@ -199,7 +213,8 @@ def install(
             f"[green]installed[/green] {tool} {version} -> "
             f"{store.display_path(target)}"
         )
-    _activate(provider, version, quiet=quiet)
+    if activate:
+        _activate(provider, version, quiet=quiet)
     return target
 
 

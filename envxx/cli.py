@@ -175,7 +175,7 @@ def _ensure_installed(
     if match is None:
         match = provider.resolve(query)
 
-    installer.install(provider, match)
+    installer.install(provider, match, activate=False)
     return match, True
 
 

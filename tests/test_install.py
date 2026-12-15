@@ -278,3 +278,133 @@ def test_install_replaces_a_directory_a_program_holds_open(monkeypatch):
     # the old tree is parked, not lost, until the next start sweeps it
     parked = root.parent / "1.100.1.retired"
     assert parked.is_dir()
+
+
+# -- the pip launcher a Windows archive leaves out ---------------------------
+def _stub_pip_tree(root):
+    """Enough of a Windows python-build-standalone tree to build a launcher."""
+    dist = root / "Lib" / "site-packages" / "pip-26.3.dist-info"
+    dist.mkdir(parents=True)
+    (dist / "entry_points.txt").write_text(
+        "[console_scripts]\n"
+        "pip=pip._internal.cli.main:cli\n"
+        "pip3=pip._internal.cli.main:cli\n",
+        encoding="utf-8",
+    )
+    launchers = root / "Lib" / "site-packages" / "pip" / "_vendor" / "distlib"
+    launchers.mkdir(parents=True)
+    (launchers / "t64.exe").write_bytes(b"MZ" + b"stub" * 32)
+    (root / "Scripts").mkdir()
+    (root / "python.exe").write_bytes(b"MZ")
+
+
+def test_windows_python_gets_a_pip_launcher_from_the_archive(tmp_path):
+    from envxx.platforms import Platform
+    from envxx.providers.python_provider import PythonProvider
+
+    staging = tmp_path / ".tmp-install"
+    target = tmp_path / "runtime" / "python" / "3.11.18"
+    _stub_pip_tree(staging)
+
+    PythonProvider(Platform("windows", "x64")).prepare("3.11.18", staging, target)
+
+    pip = staging / "Scripts" / "pip.exe"
+    assert pip.is_file()
+    assert (staging / "Scripts" / "pip3.exe").is_file()
+    data = pip.read_bytes()
+    # stub, then the shebang naming where the interpreter will finally be
+    assert data.startswith(b"MZ")
+    assert f"#!{target / 'python.exe'}\n".encode() in data
+    # the zipapp body calls the entry point pip's metadata declared
+    assert b"from pip._internal.cli.main import cli" in data
+
+
+def test_pip_launcher_follows_an_older_entry_point_name(tmp_path):
+    from envxx.platforms import Platform
+    from envxx.providers.python_provider import PythonProvider
+
+    staging = tmp_path / "tree"
+    target = staging
+    _stub_pip_tree(staging)
+    (staging / "Lib" / "site-packages" / "pip-26.3.dist-info" / "entry_points.txt").write_text(
+        "[console_scripts]\npip=pip._internal.cli.main:main\n", encoding="utf-8"
+    )
+
+    PythonProvider(Platform("windows", "x64")).prepare("3.11.18", staging, target)
+
+    data = (staging / "Scripts" / "pip.exe").read_bytes()
+    assert b"from pip._internal.cli.main import main" in data
+    # a catalogue that only names 'pip' still gets just that one launcher
+    assert not (staging / "Scripts" / "pip3.exe").exists()
+
+
+def test_a_linux_python_keeps_the_launcher_its_archive_ships(tmp_path):
+    from envxx.platforms import Platform
+    from envxx.providers.python_provider import PythonProvider
+
+    staging = tmp_path / "tree"
+    _stub_pip_tree(staging)
+
+    PythonProvider(Platform("linux", "x64")).prepare("3.11.18", staging, staging)
+
+    # no Scripts/ content to write on POSIX; bin/pip arrives in the archive
+    assert list((staging / "Scripts").iterdir()) == []
+
+
+def test_a_launcher_already_present_is_left_alone(tmp_path):
+    from envxx.platforms import Platform
+    from envxx.providers.python_provider import PythonProvider
+
+    staging = tmp_path / "tree"
+    _stub_pip_tree(staging)
+    existing = staging / "Scripts" / "pip.exe"
+    existing.write_bytes(b"from a newer python")
+
+    PythonProvider(Platform("windows", "x64")).prepare("3.11.18", staging, staging)
+
+    assert existing.read_bytes() == b"from a newer python"
+
+
+def test_install_repairs_a_version_directory_missing_the_launcher(monkeypatch):
+    """Re-running install fills in what a provider adds on top of the archive.
+
+    A directory whose entrypoint is present was installed before the launcher
+    step existed; the completeness check has to stay true for it, and the
+    provider gets another chance to finish the job.
+    """
+    from envxx import install as installer
+    from envxx.platforms import Platform
+    from envxx.providers.python_provider import PythonProvider
+
+    root = store.version_dir("python", "3.11.18", kind="runtime")
+    _stub_pip_tree(root)
+    monkeypatch.setattr(installer, "_activate", lambda *a, **k: False)
+
+    installer.install(PythonProvider(Platform("windows", "x64")), "3.11.18", quiet=True)
+
+    assert (root / "Scripts" / "pip.exe").is_file()
+
+
+def test_an_implicit_run_does_not_put_the_version_on_path(monkeypatch):
+    """A script that needs 3.11 downloads it; running it is not a request to
+    make 3.11 the machine-wide default."""
+    from envxx import cli
+    from envxx import install as installer
+    from envxx.platforms import Platform
+    from envxx.providers.python_provider import PythonProvider
+
+    provider = PythonProvider(Platform("windows", "x64"))
+    provider._versions = []
+    monkeypatch.setattr(installer, "cached_versions", lambda p: [])
+    monkeypatch.setattr(provider, "resolve", lambda query: "3.11.18")
+    seen = {}
+    monkeypatch.setattr(
+        installer,
+        "install",
+        lambda p, v, *, quiet=False, update=False, activate=True:
+            seen.update(activate=activate) or store.version_dir("python", v, kind="runtime"),
+    )
+    monkeypatch.setattr("envxx.cli._confirm_activation", lambda *a: None)
+
+    assert cli._ensure_installed(provider, "3.11") == ("3.11.18", True)
+    assert seen["activate"] is False

@@ -947,7 +947,8 @@ def test_run_installs_a_cached_archive_without_the_catalogue(tmp_path, monkeypat
     monkeypatch.setattr(
         installer,
         "install",
-        lambda p, v, *, quiet=False, update=False: calls.append((v, update)) or home / "runtime",
+        lambda p, v, *, quiet=False, update=False, activate=True:
+            calls.append((v, update)) or home / "runtime",
     )
 
     assert _ensure_installed(provider, "3.10") == ("3.10.22", True)
@@ -1056,7 +1057,7 @@ def test_a_run_downloads_when_nothing_is_installed(tmp_path, monkeypatch):
     monkeypatch.setattr(
         installer,
         "install",
-        lambda p, v, *, quiet=False, update=False:
+        lambda p, v, *, quiet=False, update=False, activate=True:
             installed.append(v) or tmp_path,
     )
 
